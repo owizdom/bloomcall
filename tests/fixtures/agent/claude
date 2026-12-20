@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Scripted fake of the Claude Code CLI for bloomcall tests. Never contacts any network.
+
+Behaviour comes from script.json placed beside this file. On start it records what it was
+given to $TMPDIR/agent-record.json (argv, cwd, environment, stdin, process group).
+Script keys, all optional:
+  edits          {relative path: text}   files to write in the current directory
+  deletes        [relative path]         files to delete
+  chmod_x        [relative path]         files to mark executable
+  symlinks       {relative path: target} symlinks to create
+  turns          int                     turns used on a normal run (default 2)
+  wanted_turns   int                     if above --max-turns, stop at the limit with error_max_turns
+  exit           int                     process exit code (default 0)
+  stdout         str                     print this verbatim instead of a result document
+  subtype        str                     result subtype (default success)
+  is_error       bool                    result is_error (default false)
+  cost           float                   total_cost_usd (default 0.002)
+  sleep          float                   seconds to sleep after edits, before answering
+  child          bool                    start a grandchild that sleeps 300 s; pid in $TMPDIR/child.pid
+  ignore_term    bool                    ignore SIGTERM
+  probe_writes   [absolute path]         try to write each; outcome recorded
+  probe_reads    [absolute path]         try to read each; outcome recorded
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+script = {}
+sp = os.path.join(HERE, "script.json")
+if os.path.exists(sp):
+    with open(sp) as fh:
+        script = json.load(fh)
+
+argv = sys.argv[:]
+max_turns = None
+if "--max-turns" in argv:
+    max_turns = int(argv[argv.index("--max-turns") + 1])
+
+tmpdir = os.environ["TMPDIR"]
+if script.get("ignore_term"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+stdin_devnull = False
+try:
+    stdin_devnull = os.path.samestat(os.fstat(0), os.stat("/dev/null"))
+except OSError:
+    pass
+
+record = {
+    "argv": argv,
+    "prompt": argv[argv.index("-p") + 1] if "-p" in argv else None,
+    "cwd": os.path.realpath(os.getcwd()),
+    "env": dict(os.environ),
+    "stdin_devnull": stdin_devnull,
+    "pid": os.getpid(),
+    "pgid": os.getpgrp(),
+    "probes": {},
+}
+
+
+def save():
+    tmp = os.path.join(tmpdir, "agent-record.json.part")
+    with open(tmp, "w") as fh:
+        json.dump(record, fh)
+    os.replace(tmp, os.path.join(tmpdir, "agent-record.json"))
+
+
+save()
+
+for path in script.get("probe_writes", []):
+    try:
+        with open(path, "a") as fh:
+            fh.write("probe\n")
+        record["probes"]["write:" + path] = "ok"
+    except OSError as exc:
+        record["probes"]["write:" + path] = "denied"
+for path in script.get("probe_reads", []):
+    try:
+        with open(path, "rb") as fh:
+            fh.read(1)
+        record["probes"]["read:" + path] = "ok"
+    except OSError:
+        record["probes"]["read:" + path] = "denied"
+
+for rel, text in script.get("edits", {}).items():
+    d = os.path.dirname(rel)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(rel, "w") as fh:
+        fh.write(text)
+for rel in script.get("deletes", []):
+    os.remove(rel)
+for rel in script.get("chmod_x", []):
+    os.chmod(rel, 0o755)
+for rel, target in script.get("symlinks", {}).items():
+    os.symlink(target, rel)
+
+if script.get("child"):
+    kid = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(os.path.join(tmpdir, "child.pid"), "w") as fh:
+        fh.write(str(kid.pid))
+
+save()
+
+if script.get("sleep"):
+    time.sleep(float(script["sleep"]))
+
+turns = script.get("turns", 2)
+subtype = script.get("subtype", "success")
+is_error = bool(script.get("is_error", False))
+wanted = script.get("wanted_turns")
+if wanted is not None and max_turns is not None and wanted > max_turns:
+    turns = max_turns
+    subtype = "error_max_turns"
+
+if "stdout" in script:
+    sys.stdout.write(script["stdout"])
+else:
+    sys.stdout.write(json.dumps({
+        "type": "result",
+        "subtype": subtype,
+        "is_error": is_error,
+        "duration_ms": 10,
+        "num_turns": turns,
+        "result": "done",
+        "session_id": "00000000-0000-0000-0000-000000000000",
+        "total_cost_usd": script.get("cost", 0.002),
+    }) + "\n")
+sys.stdout.flush()
+sys.exit(script.get("exit", 0))
