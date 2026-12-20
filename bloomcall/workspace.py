@@ -49,23 +49,25 @@ _RECORDS = {}  # type: Dict[str, Tuple[bytes, Path]]
 # ------------------------------------------------------------------ git plumbing
 
 
-def _git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+def _git_env(extra: Optional[Dict[str, str]] = None, isolated: bool = False) -> Dict[str, str]:
     env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
     env.setdefault("PATH", "/usr/bin:/bin")
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_CONFIG_NOSYSTEM"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1" if isolated else "0"
+    if isolated:
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
     if extra:
         env.update(extra)
     return env
 
 
 def _git(cwd, args: List[str], env: Optional[Dict[str, str]] = None,
-         data: Optional[bytes] = None) -> "subprocess.CompletedProcess":
+         data: Optional[bytes] = None, isolated: bool = False) -> "subprocess.CompletedProcess":
     argv = ["git", "--no-pager"] + _SAFE_CONFIG + list(args)
     try:
         return subprocess.run(
-            argv, cwd=str(cwd), env=_git_env(env), input=data,
+            argv, cwd=str(cwd), env=_git_env(env, isolated), input=data,
             stdin=None if data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT,
         )
@@ -81,13 +83,13 @@ def _text(proc) -> str:
     return proc.stdout.decode("utf-8", "replace").strip()
 
 
-def _git_dirs(root: Path) -> Tuple[Path, Path]:
+def _git_dirs(root: Path, isolated: bool = False) -> Tuple[Path, Path]:
     """(absolute git dir, absolute common dir) for the repository at root."""
-    proc = _git(root, ["rev-parse", "--absolute-git-dir"])
+    proc = _git(root, ["rev-parse", "--absolute-git-dir"], isolated=isolated)
     if proc.returncode != 0:
         raise BloomError("workspace_failed")
     gitdir = Path(_text(proc))
-    proc = _git(root, ["rev-parse", "--git-common-dir"])
+    proc = _git(root, ["rev-parse", "--git-common-dir"], isolated=isolated)
     if proc.returncode != 0:
         raise BloomError("workspace_failed")
     common = Path(_text(proc))
@@ -232,21 +234,16 @@ def remove_workspace(repo: Repository, workspace: Workspace) -> None:
     root = Path(workspace.root)
     recorded = _RECORDS.get(str(root))
     admin = recorded[1] if recorded else None
-    if admin is None:
-        try:
-            text = (root / ".git").read_text()
-            if text.startswith("gitdir:"):
-                admin = Path(text.split(":", 1)[1].strip())
-        except (OSError, UnicodeDecodeError):
-            admin = None
     try:
-        if root.exists() or admin is not None:
+        if recorded is None:
+            _rmtree(root)
+        elif root.exists() or admin is not None:
             proc = None
-            if recorded is None or _tree_entry_intact(root, recorded[0]):
+            if _tree_entry_intact(root, recorded[0]):
                 proc = _git(repo.root, ["worktree", "remove", "--force", str(root)])
             if proc is None or proc.returncode != 0:
                 _rmtree(root)
-                _drop_admin(repo, admin, root, trusted=recorded is not None)
+                _drop_admin(repo, admin, root, trusted=True)
         for p in (workspace.home, workspace.config, workspace.tmp):
             _rmtree(Path(p))
         try:
@@ -260,9 +257,28 @@ def remove_workspace(repo: Repository, workspace: Workspace) -> None:
     for p in (root, workspace.home, workspace.config, workspace.tmp):
         if os.path.lexists(str(p)):
             raise BloomError("cleanup_failed")
-    if admin is not None and recorded is not None and os.path.lexists(str(admin)):
+    if recorded is None:
+        if _still_listed(repo, root):
+            raise BloomError("cleanup_failed")
+    elif admin is not None and os.path.lexists(str(admin)):
         raise BloomError("cleanup_failed")
     _RECORDS.pop(str(root), None)
+
+
+def _still_listed(repo: Repository, root: Path) -> bool:
+    proc = _git(repo.root, ["worktree", "list", "--porcelain", "-z"])
+    if proc.returncode != 0:
+        raise BloomError("cleanup_failed")
+    target = os.path.realpath(str(root))
+    candidates = {str(root), target, os.path.join(os.path.realpath(str(root.parent)), root.name)}
+    for field in proc.stdout.split(b"\0"):
+        if field.startswith(b"worktree "):
+            listed = field[9:].decode("utf-8", "surrogateescape")
+            if listed in candidates or os.path.realpath(listed) == target \
+                    or os.path.join(os.path.realpath(os.path.dirname(listed)),
+                                    os.path.basename(listed)) in candidates:
+                return True
+    return False
 
 
 def _tree_entry_intact(root: Path, data: bytes) -> bool:
@@ -324,9 +340,9 @@ def _check_path(rel: str) -> None:
 def capture_candidate(repo: Repository, workspace: Workspace) -> Candidate:
     root = Path(workspace.root)
     recorded = _RECORDS.get(str(root))
-    if recorded is not None and not _tree_entry_intact(root, recorded[0]):
+    if recorded is None or not _tree_entry_intact(root, recorded[0]):
         raise BloomError("candidate_invalid")
-    _gitdir, common = _git_dirs(root)
+    _gitdir, common = _git_dirs(root, isolated=True)
     scratch = tempfile.mkdtemp(prefix="bloomcall-capture-")
     try:
         objects = os.path.join(scratch, "objects")
@@ -338,7 +354,7 @@ def capture_candidate(repo: Repository, workspace: Workspace) -> Candidate:
         }
 
         def run(args, data=None):
-            proc = _git(root, args, env=env, data=data)
+            proc = _git(root, args, env=env, data=data, isolated=True)
             if proc.returncode != 0:
                 raise BloomError("workspace_failed")
             return proc

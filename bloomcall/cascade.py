@@ -535,6 +535,8 @@ class _Run(object):
             try:
                 s.apply_candidate(self.repo, candidate)
             except Exception as exc:
+                if self.signum is not None:
+                    raise KeyboardInterrupt() from None
                 code = exc.code if isinstance(exc, BloomError) else "apply_failed"
                 if code not in ("checkout_changed", "apply_failed"):
                     code = "apply_failed"
