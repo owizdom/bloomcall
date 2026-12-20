@@ -212,7 +212,7 @@ def test_darkbloom_agent_invocation_is_exactly_the_section_4_6_vector(repo, run_
         "-p", bc("runner").build_prompt(request.task, request.test),
         "--bare", "--output-format", "json",
         "--max-turns", "37",
-        "--permission-mode", "bypassPermissions",
+        "--allowedTools", "Bash", "Edit", "Write", "Read", "Glob", "Grep", "MultiEdit", "TodoWrite",
         "--model", "claude-opus-5-5",
         "--disallowedTools", "WebSearch", "WebFetch",
     ]
@@ -226,7 +226,8 @@ def test_claude_agent_invocation_appends_the_budget_flag(repo, run_dir, agent):
     base = [
         "-p", bc("runner").build_prompt(request.task, request.test),
         "--bare", "--output-format", "json", "--max-turns", "12",
-        "--permission-mode", "bypassPermissions", "--model", "claude-opus-5-5",
+        "--allowedTools", "Bash", "Edit", "Write", "Read", "Glob", "Grep", "MultiEdit", "TodoWrite",
+        "--model", "claude-opus-5-5",
         "--disallowedTools", "WebSearch", "WebFetch", "--max-budget-usd",
     ]
     assert argv[1:-1] == base
@@ -275,6 +276,10 @@ def _assert_private_dirs_and_no_leaks(env, ws):
     assert Path(env["HOME"]).resolve() == ws.home.resolve()
     assert Path(env["CLAUDE_CONFIG_DIR"]).resolve() == ws.config.resolve()
     assert Path(env["TMPDIR"]).resolve() == ws.tmp.resolve()
+    # Ruling 60, from the first live run: Claude Code keeps its scratch files under CLAUDE_CODE_TMPDIR,
+    # and without it tries /tmp/claude-<uid>, which the sandbox denies.
+    assert Path(env["CLAUDE_CODE_TMPDIR"]).resolve() == ws.tmp.resolve()
+    assert env["TMPPREFIX"].startswith(str(ws.tmp))
     assert not any(D_KEY in v for v in env.values())
     for name in ("DARKBLOOM_API_KEY", "HEARTH_API_KEY_FILE", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "GIT_ASKPASS"):
         assert name not in env, name

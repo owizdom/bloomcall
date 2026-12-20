@@ -56,6 +56,10 @@ def _base_env(workspace: Workspace) -> Dict[str, str]:
 def _agent_env(arm: str, workspace: Workspace, credentials: Credentials, bridge: Any) -> Dict[str, str]:
     env = _base_env(workspace)
     env["CLAUDE_CONFIG_DIR"] = str(workspace.config)
+    # Claude Code keeps scratch files under CLAUDE_CODE_TMPDIR; without it, it uses
+    # /tmp/claude-<uid>, which the sandbox denies (found on the first live run).
+    env["CLAUDE_CODE_TMPDIR"] = str(workspace.tmp)
+    env["TMPPREFIX"] = str(workspace.tmp / "zsh")
     env["DISABLE_TELEMETRY"] = "1"
     env["DISABLE_AUTOUPDATER"] = "1"
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
@@ -279,7 +283,8 @@ def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Cre
         raise BloomError("agent_launch_failed")
     argv = [claude, "-p", build_prompt(request.task, request.test), "--bare",
             "--output-format", "json", "--max-turns", str(request.limits.turns),
-            "--permission-mode", "bypassPermissions", "--model", MODEL,
+            "--allowedTools", "Bash", "Edit", "Write", "Read", "Glob", "Grep", "MultiEdit", "TodoWrite",
+            "--model", MODEL,
             "--disallowedTools", "WebSearch", "WebFetch"]
     port = None
     if arm == "c":
