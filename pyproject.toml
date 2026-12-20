@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloomcall"
+version = "0.1.0"
+description = "Try Darkbloom first, hand off to Claude when the tests stay red."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+bloomcall = "bloomcall.cli:entrypoint"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["bloomcall"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
