@@ -1,0 +1,19 @@
+{
+ "id": "chatcmpl-fixture",
+ "object": "chat.completion",
+ "model": "dark-model",
+ "choices": [
+  {
+   "index": 0,
+   "message": {
+    "role": "assistant",
+    "content": "I renamed get_user to fetch_user in three files and ran the tests. They pass."
+   },
+   "finish_reason": "stop"
+  }
+ ],
+ "usage": {
+  "prompt_tokens": 300,
+  "completion_tokens": 50
+ }
+}

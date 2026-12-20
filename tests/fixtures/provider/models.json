@@ -1,0 +1,31 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "other-model",
+   "object": "model",
+   "context_length": 8192,
+   "max_output_length": 2048,
+   "pricing": {
+    "prompt": "0.000009",
+    "completion": "0.000009",
+    "image": "0",
+    "request": "0",
+    "input_cache_read": "0.000009"
+   }
+  },
+  {
+   "id": "dark-model",
+   "object": "model",
+   "context_length": 262144,
+   "max_output_length": 32768,
+   "pricing": {
+    "prompt": "0.00000007",
+    "completion": "0.00000035",
+    "image": "0",
+    "request": "0",
+    "input_cache_read": "0.00000001"
+   }
+  }
+ ]
+}

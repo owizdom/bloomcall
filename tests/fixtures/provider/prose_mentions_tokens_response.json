@@ -1,0 +1,19 @@
+{
+ "id": "chatcmpl-fixture",
+ "object": "chat.completion",
+ "model": "dark-model",
+ "choices": [
+  {
+   "index": 0,
+   "message": {
+    "role": "assistant",
+    "content": "Harmony marks a tool call with the tokens <|channel|>, <|constrain|> and <|message|>. This change does not emit them; it only renames fetch_user in src/api.py."
+   },
+   "finish_reason": "stop"
+  }
+ ],
+ "usage": {
+  "prompt_tokens": 300,
+  "completion_tokens": 50
+ }
+}
