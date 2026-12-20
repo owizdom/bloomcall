@@ -182,8 +182,16 @@ def _check_secrets(request: Request, cred: Credentials) -> None:
 # ------------------------------------------------------------------- services
 
 
-def production_services() -> Services:
-    """Wire the real implementations. Modules from later tracks load here, not at import."""
+TEST_URL_VARIABLE = "BLOOMCALL_TEST_DARKBLOOM_URL"
+
+
+def production_services(env: Optional[Mapping[str, str]] = None) -> Services:
+    """Wire the real implementations. Modules from later tracks load here, not at import.
+
+    A non-empty BLOOMCALL_TEST_DARKBLOOM_URL in env replaces Darkbloom's base URL and marks the
+    run record with test_endpoint true. The variable is read from env only.
+    """
+    test_url = (env or {}).get(TEST_URL_VARIABLE) or None
     try:
         import importlib
 
@@ -192,19 +200,32 @@ def production_services() -> Services:
 
         workspace, bridge, runner = mod("workspace"), mod("bridge"), mod("runner")
         limits, records = mod("limits"), mod("records")
+        fetch_price, start_bridge, store_record = (
+            bridge.fetch_price, bridge.start_bridge, records.store_record)
+        if test_url is not None:
+            def fetch_price(model, key, timeout, _f=bridge.fetch_price):  # type: ignore
+                return _f(model, key, timeout, base_url=test_url)
+
+            def start_bridge(key, price, spend, deadline, clock,  # type: ignore
+                             _f=bridge.start_bridge):
+                return _f(key, price, spend, deadline, clock, base_url=test_url)
+
+        def store_record(run_dir, record, _f=records.store_record):  # type: ignore
+            return _f(run_dir, dict(record, test_endpoint=test_url is not None))
+
         return Services(
             inspect_repository=workspace.inspect_repository,
             create_workspace=workspace.create_workspace,
             capture_candidate=workspace.capture_candidate,
             apply_candidate=workspace.apply_candidate,
             remove_workspace=workspace.remove_workspace,
-            fetch_price=bridge.fetch_price,
-            start_bridge=bridge.start_bridge,
+            fetch_price=fetch_price,
+            start_bridge=start_bridge,
             run_agent=runner.run_agent,
             run_test=runner.run_test,
             claude_allowance=limits.claude_allowance,
             create_run=records.create_run,
-            store_record=records.store_record,
+            store_record=store_record,
             store_patch=records.store_patch,
             monotonic=time.monotonic,
             utcnow=lambda: datetime.now(timezone.utc),
@@ -318,7 +339,7 @@ def main(
                               request.limits, "darkbloom_only")
             stderr.write(NOTICE_NO_ANTHROPIC)
         if services is None:
-            services = production_services()
+            services = production_services(env)
         repo = services.inspect_repository(cwd)
         home = env.get("HOME") or os.path.expanduser("~")
         state_root = Path(home) / ".local" / "state" / "bloomcall" / "runs"

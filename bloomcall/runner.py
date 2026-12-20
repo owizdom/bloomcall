@@ -79,23 +79,14 @@ def _micro_string(microusd: int) -> str:
 
 
 def _claude_budget(spend: Any) -> int:
-    """The session allowance in microdollars for the c arm.
+    """The session allowance in microdollars for the c arm (RULINGS 43).
 
-    The cascade reserves the allowance for arm c before launching, which leaves available()
-    at zero; the reserved amount is then the allowance. Without a reservation the allowance is
-    derived from available().
+    The cascade sets spend.claude_budget_microusd before launching; without it the allowance
+    is derived from available().
     """
-    held = 0
-    active = getattr(spend, "_active", None)
-    if isinstance(active, dict):
-        for entry in active.values():
-            try:
-                if entry[0] == "c":
-                    held = max(held, int(entry[1]))
-            except (TypeError, ValueError, IndexError):
-                continue
-    if held > 0:
-        return claude_allowance(held)[0]
+    budget = getattr(spend, "claude_budget_microusd", None)
+    if isinstance(budget, int) and not isinstance(budget, bool):
+        return budget
     return claude_allowance(spend.available())[0]
 
 

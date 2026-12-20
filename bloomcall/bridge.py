@@ -11,6 +11,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional, Tuple
@@ -298,6 +299,13 @@ class BridgeHandle(object):
     def leak_detected(self) -> bool:
         return self._state["leak"]
 
+    @property
+    def calls(self) -> list:
+        """One row per upstream request, retries included, ordered by request then try."""
+        with self._lock:
+            rows = [dict(r) for r in self._state["calls"]]
+        return sorted(rows, key=lambda r: (r["request"], r["try"]))
+
     def stop(self) -> None:
         if not self._stopped:
             self._stopped = True
@@ -329,51 +337,78 @@ def start_bridge(key: str, price: Price, spend: Any, deadline: float,
     opener = _opener()
     url = base_url.rstrip("/") + "/chat/completions"
     max_out = min(price.max_output_tokens, OUTPUT_CEILING)
-    state = {"leak": False}
+    state = {"leak": False, "calls": [], "requests": 0}
     lock = threading.Lock()
     workers = []
 
-    def attempt(data, reservation_tokens):
-        """One physical request. Returns (resp or None, retryable)."""
+    def attempt(data, reservation_tokens, number, try_no):
+        """One physical request. Returns (resp or None, retryable, admitted)."""
         remaining = deadline - clock()
         if remaining <= 0:
             return None, False, False
-        reservation = spend.reserve("d", price_usage(price, price.context_tokens,
-                                                     reservation_tokens))
+        reserved = price_usage(price, price.context_tokens, reservation_tokens)
+        reservation = spend.reserve("d", reserved)
+        started = datetime.now(timezone.utc)
+        t_start = clock()
         resp, retryable, charge = None, False, None
+        tokens_in = tokens_out = None
+        status, http_status = "error", None
         try:
             req = urllib.request.Request(url, data=data, method="POST", headers={
                 "Content-Type": "application/json", "Authorization": "Bearer " + key})
             with opener.open(req, timeout=remaining) as r:
-                status = r.status
+                http_status = r.status
                 parsed = json.loads(r.read().decode("utf-8"))
-            if status == 200 and _usable(parsed):
+            if http_status == 200 and _usable(parsed):
                 resp = parsed
+                status = "ok"
                 usage = _valid_usage(parsed.get("usage"))
                 if usage is not None:
+                    tokens_in, tokens_out = usage
                     charge = price_usage(price, usage[0], usage[1])
         except urllib.error.HTTPError as exc:
+            http_status = exc.code
             retryable = exc.code == 429 or (exc.code == 422 and _capability_422(exc))
         except Exception as exc:
             retryable = _is_timeout(exc)
+            if retryable:
+                status = "timeout"
         finally:
             try:
                 spend.settle(reservation, charge)
             except BloomError:
                 resp = None
                 retryable = False
+                charge = None
                 state["accounting"] = True
+            row = {
+                "reservation": reservation, "request": number, "try": try_no,
+                "started_at": started.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (started.microsecond // 1000),
+                "elapsed_ms": max(0, int((clock() - t_start) * 1000)),
+                "status": status, "http_status": http_status, "prompt_bytes": len(data),
+                "max_tokens": reservation_tokens,
+                "input_tokens": tokens_in if charge is not None else None,
+                "output_tokens": tokens_out if charge is not None else None,
+                "reserved_microusd": reserved,
+                "known_microusd": charge if charge is not None else 0,
+                "unknown_microusd": 0 if charge is not None else reserved,
+            }
+            with lock:
+                state["calls"].append(row)
         return resp, retryable, True
 
     def call(openai_body):
         data = json.dumps(openai_body).encode("utf-8")
         tokens = openai_body["max_tokens"]
+        with lock:
+            state["requests"] += 1
+            number = state["requests"]
         try:
-            resp, retryable, _ = attempt(data, tokens)
+            resp, retryable, _ = attempt(data, tokens, number, 1)
             if resp is None and retryable:
                 if deadline - clock() > RETRY_DELAY:
                     sleep(RETRY_DELAY)
-                    resp, _, _ = attempt(data, tokens)
+                    resp, _, _ = attempt(data, tokens, number, 2)
         except BloomError:
             return None
         except Exception:

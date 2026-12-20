@@ -104,6 +104,7 @@ class _Run(object):
         self.c_res = None  # type: Optional[int]
         self.c_reservation_id = 0
         self.c_reserved = 0
+        self.c_allowance = 0
         self.c_known = 0
         self.c_unknown = 0
         self.c_launched = False
@@ -408,6 +409,7 @@ class _Run(object):
             self._check_cancel()
         else:
             self.c_launched = True
+            self.spend.claude_budget_microusd = self.c_allowance
         result = s.run_agent(arm, request, ws, self.creds, handle, self.spend, self.deadline[arm],
                              s.monotonic)
         self._check_cancel()
@@ -468,7 +470,7 @@ class _Run(object):
     def _claude(self, reason: Optional[str]) -> str:
         s = self.s
         self._check_cancel()
-        _, maximum = s.claude_allowance(self.spend.available())
+        first, maximum = s.claude_allowance(self.spend.available())
         if not _is_int(maximum) or maximum <= 0:
             raise BloomError("spend_unavailable")
         c = self.rec["claude"]
@@ -484,6 +486,7 @@ class _Run(object):
             self.rec["handoff_reason"] = None
             raise
         self.c_res, self.c_reservation_id, self.c_reserved = reservation, reservation, maximum
+        self.c_allowance = first
         self.t0["c"] = start
         self.deadline["c"] = start + self.request.limits.seconds
         self.current = "c"
