@@ -169,8 +169,16 @@ class _Run(object):
         active = max(0, held - known - unknown)
         c_active = self.c_reserved if self.c_res is not None else 0
         d_known, d_unknown = self.spend.totals("d")
+        d_known = max(d_known, self._observed_known())
         return {"darkbloom": (d_known, d_unknown, max(0, active - c_active)),
                 "claude": (self.c_known, self.c_unknown, c_active)}
+
+    def _observed_known(self) -> int:
+        """Darkbloom's known charges as the bridge saw them, an over-charge included."""
+        try:
+            return sum(int(r.get("known_microusd") or 0) for r in self._rows())
+        except Exception:
+            return 0
 
     def _money_peek(self) -> Optional[Dict[str, Tuple[int, int, int]]]:
         """Read the guard while its lock is held by this very call chain (checkpoint)."""
@@ -441,7 +449,12 @@ class _Run(object):
 
     def _judge(self, arm: str, ws: Any, a: Dict[str, Any]) -> str:
         s = self.s
-        candidate = s.capture_candidate(self.repo, ws)
+        try:
+            candidate = s.capture_candidate(self.repo, ws)
+        except BloomError as exc:
+            if exc.code == "candidate_invalid":
+                return "agent_error"
+            raise
         self._check_cancel()
         patch = candidate.patch
         for key in (self.creds.darkbloom, self.creds.anthropic):
@@ -549,7 +562,8 @@ class _Run(object):
         if self.error is None:
             self.error = code
             self.exit = ERRORS[code][0]
-            self.result = "budget_exhausted" if self.exit == 4 else "error"
+            self.result = ("budget_exhausted" if self.exit == 4
+                           else "accounting_error" if code == "accounting_error" else "error")
 
     def run(self) -> None:
         try:
@@ -559,9 +573,9 @@ class _Run(object):
             except KeyboardInterrupt:
                 self._cancel()
             except BloomError as exc:
-                self._error(exc.code)
+                self._error("cancelled" if self.signum is not None else exc.code)
             except Exception:
-                self._error("internal_error")
+                self._error("cancelled" if self.signum is not None else "internal_error")
         finally:
             self._finalize()
 

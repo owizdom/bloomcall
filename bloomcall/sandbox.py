@@ -59,6 +59,8 @@ _PROTECT = """
   (subpath (param "TMP"))
   (subpath (param "WSHOME"))
   (subpath "/dev"))
+;; The worktree's .git entry is never writable: not written, unlinked or renamed.
+(deny file-write* (literal (param "WORKGIT")))
 
 ;; Network. Unix sockets stay allowed; the DNS resolver socket only for the direct arm.
 (deny network*)
@@ -170,6 +172,7 @@ def sandbox_argv(arm: str, workspace: Workspace, argv: Sequence[str],
     params = {
         "REAL_HOME": home,
         "WORK": _real(str(workspace.root)),
+        "WORKGIT": os.path.join(_real(str(workspace.root)), ".git"),
         "CFG": _real(str(workspace.config)),
         "TMP": _real(str(workspace.tmp)),
         "WSHOME": _real(str(workspace.home)),

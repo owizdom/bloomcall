@@ -300,6 +300,14 @@ class BridgeHandle(object):
         return self._state["leak"]
 
     @property
+    def accounting_error(self) -> bool:
+        return self._state["accounting"]
+
+    @property
+    def budget_denied(self) -> bool:
+        return self._state["denied"]
+
+    @property
     def calls(self) -> list:
         """One row per upstream request, retries included, ordered by request then try."""
         with self._lock:
@@ -333,13 +341,16 @@ def start_bridge(key: str, price: Price, spend: Any, deadline: float,
                  ping_every: float = PING_EVERY) -> BridgeHandle:
     import time
     sleep = sleep if sleep is not None else time.sleep
-    client_key = secrets.token_urlsafe(24)
+    client_key = secrets.token_urlsafe(32)
     opener = _opener()
     url = base_url.rstrip("/") + "/chat/completions"
     max_out = min(price.max_output_tokens, OUTPUT_CEILING)
-    state = {"leak": False, "calls": [], "requests": 0}
+    state = {"leak": False, "accounting": False, "denied": False, "calls": [], "requests": 0}
     lock = threading.Lock()
     workers = []
+
+    def _latched():
+        return state["leak"] or state["accounting"] or state["denied"]
 
     def attempt(data, reservation_tokens, number, try_no):
         """One physical request. Returns (resp or None, retryable, admitted)."""
@@ -347,7 +358,19 @@ def start_bridge(key: str, price: Price, spend: Any, deadline: float,
         if remaining <= 0:
             return None, False, False
         reserved = price_usage(price, price.context_tokens, reservation_tokens)
-        reservation = spend.reserve("d", reserved)
+        if _latched():
+            return None, False, False
+        try:
+            reservation = spend.reserve("d", reserved)
+        except BloomError as exc:
+            state["denied" if exc.code == "budget_exhausted" else "accounting"] = True
+            raise
+        if _latched():  # a latch was set while this request was being reserved
+            try:
+                spend.settle(reservation, 0)
+            except BloomError:
+                pass
+            return None, False, False
         started = datetime.now(timezone.utc)
         t_start = clock()
         resp, retryable, charge = None, False, None
@@ -356,7 +379,7 @@ def start_bridge(key: str, price: Price, spend: Any, deadline: float,
         try:
             req = urllib.request.Request(url, data=data, method="POST", headers={
                 "Content-Type": "application/json", "Authorization": "Bearer " + key})
-            with opener.open(req, timeout=remaining) as r:
+            with opener.open(req, timeout=min(120, remaining)) as r:
                 http_status = r.status
                 parsed = json.loads(r.read().decode("utf-8"))
             if http_status == 200 and _usable(parsed):
@@ -379,8 +402,9 @@ def start_bridge(key: str, price: Price, spend: Any, deadline: float,
             except BloomError:
                 resp = None
                 retryable = False
-                charge = None
                 state["accounting"] = True
+                if charge is None or charge <= reserved:
+                    charge = None
             row = {
                 "reservation": reservation, "request": number, "try": try_no,
                 "started_at": started.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (started.microsecond // 1000),
@@ -412,6 +436,8 @@ def start_bridge(key: str, price: Price, spend: Any, deadline: float,
         except BloomError:
             return None
         except Exception:
+            return None
+        if _latched() and not state["leak"]:
             return None
         if resp is not None and _is_leak(resp):
             state["leak"] = True

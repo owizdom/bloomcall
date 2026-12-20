@@ -118,29 +118,63 @@ def _stop_group(proc: "subprocess.Popen") -> None:
         pass
 
 
+_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
 def _launch(argv: List[str], cwd: str, env: Dict[str, str], stdout: Any, stderr: Any,
-            code: str) -> "subprocess.Popen":
+            code: str, child_mask: Any = ()) -> "subprocess.Popen":
+    def unmask() -> None:  # the child must not inherit the blocked signals
+        signal.pthread_sigmask(signal.SIG_SETMASK, child_mask)
+
     try:
         return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                stdout=stdout, stderr=stderr, start_new_session=True)
+                                stdout=stdout, stderr=stderr, start_new_session=True,
+                                preexec_fn=unmask)
     except (OSError, ValueError):
         raise BloomError(code) from None
 
 
-def _supervise(proc: "subprocess.Popen", deadline: float, clock: Callable[[], float]) -> bool:
-    """Wait for the child or the deadline. True when the deadline expired.
+def _run_child(argv: List[str], cwd: str, env: Dict[str, str], stdout: Any, stderr: Any,
+               code: str, deadline: float, clock: Callable[[], float],
+               halt: Optional[Callable[[], bool]] = None) -> Tuple["subprocess.Popen", bool]:
+    """Spawn the child with SIGINT and SIGTERM blocked, restore the mask once the child is under
+    the supervising try block (RULINGS 52), and wait. Returns (process, deadline expired)."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
+    restored = [False]
+
+    def restore() -> None:
+        if not restored[0]:
+            restored[0] = True
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+    try:
+        proc = _launch(argv, cwd, env, stdout, stderr, code, previous)
+        expired = _supervise(proc, deadline, clock, halt, restore)
+    finally:
+        restore()
+    return proc, expired
+
+
+def _supervise(proc: "subprocess.Popen", deadline: float, clock: Callable[[], float],
+               halt: Optional[Callable[[], bool]] = None,
+               restore: Optional[Callable[[], None]] = None) -> bool:
+    """Wait for the child, the deadline or a halt request. True when the deadline expired.
 
     The group is always stopped before this returns or raises.
     """
     expired = False
     try:
+        if restore is not None:
+            restore()
         while True:
+            if halt is not None and halt():
+                break
             remaining = deadline - clock()
             if remaining <= 0:
                 expired = proc.poll() is None
                 break
             try:
-                proc.wait(timeout=min(remaining, 0.25))
+                proc.wait(timeout=min(remaining, 0.1 if halt is not None else 0.25))
                 break
             except subprocess.TimeoutExpired:
                 continue
@@ -200,11 +234,33 @@ def _cost_microusd(value: Any) -> Optional[int]:
     return int(micro) if micro >= 0 else None
 
 
-def _leak_detected(bridge: Any) -> bool:
-    flag = getattr(bridge, "leak_detected", False)
+def _latch(bridge: Any, name: str) -> bool:
+    flag = getattr(bridge, name, False)
     if callable(flag):
         flag = flag()
     return flag is True
+
+
+def _leak_detected(bridge: Any) -> bool:
+    return _latch(bridge, "leak_detected")
+
+
+LATCH_GRACE = 0.5
+
+
+def _latch_halt(bridge: Any, clock: Callable[[], float]) -> Callable[[], bool]:
+    """Halt once a latch has been set for LATCH_GRACE seconds, so the 529 that answers the
+    request that set it reaches the agent first."""
+    seen = []  # type: List[float]
+
+    def halt() -> bool:
+        if not any(_latch(bridge, n) for n in ("accounting_error", "budget_denied", "leak_detected")):
+            return False
+        if not seen:
+            seen.append(clock())
+        return clock() - seen[0] >= LATCH_GRACE
+
+    return halt
 
 
 def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Credentials,
@@ -232,16 +288,19 @@ def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Cre
         port = urlsplit(bridge.url).port
     command = sandbox_argv(arm, workspace, argv, bridge_port=port)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = _launch(command, str(workspace.root), env, out, err, "agent_launch_failed")
-        expired = _supervise(proc, deadline, clock)
+        proc, expired = _run_child(command, str(workspace.root), env, out, err,
+                                   "agent_launch_failed", deadline, clock,
+                                   _latch_halt(bridge, clock) if arm == "d" else None)
         elapsed = _elapsed_ms(start, clock)
         code = proc.returncode
         if _sandbox_refused(code, err):
             raise BloomError("sandbox_failed")
         out.seek(0)
         text = out.read(MAX_OUTPUT_BYTES).decode("utf-8", "replace")
-    if expired:
-        return AgentResult("wall_limit", code, None, elapsed, None)
+    if _latch(bridge, "accounting_error"):
+        return AgentResult("accounting_error", code, None, elapsed, None)
+    if _latch(bridge, "budget_denied"):
+        return AgentResult("budget_limit", code, None, elapsed, None)
     parsed = _parse_result(text)
     turns = None  # type: Optional[int]
     reported = None  # type: Optional[int]
@@ -251,6 +310,8 @@ def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Cre
             reported = _cost_microusd(parsed.get("total_cost_usd"))
     if parsed is not None and parsed.get("subtype") == "error_max_turns":
         status = "turn_limit"
+    elif expired:
+        return AgentResult("wall_limit", code, None, elapsed, None)
     elif arm == "d" and _leak_detected(bridge):
         status = "tool_leak"
     elif parsed is None or code != 0 or parsed["is_error"] or parsed.get("subtype") != "success":
@@ -270,9 +331,8 @@ def run_test(command: str, workspace: Workspace, deadline: float,
         return TestResult("timeout", None, 0)
     argv = sandbox_argv("test", workspace, ["/bin/sh", "-c", command])
     with tempfile.TemporaryFile() as err:
-        proc = _launch(argv, str(workspace.root), _test_env(workspace), subprocess.DEVNULL,
-                       err, "test_launch_failed")
-        expired = _supervise(proc, deadline, clock)
+        proc, expired = _run_child(argv, str(workspace.root), _test_env(workspace),
+                                   subprocess.DEVNULL, err, "test_launch_failed", deadline, clock)
         elapsed = _elapsed_ms(start, clock)
         code = proc.returncode
         if not expired and _sandbox_refused(code, err):

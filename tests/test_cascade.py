@@ -376,7 +376,6 @@ STOPS = [
     ("bridge", lambda: {"bridge_error": err("bridge_failed")}, 3, "bridge_failed", "infra_error"),
     ("launch", lambda: {"agent": err("agent_launch_failed")}, 3, "agent_launch_failed", "infra_error"),
     ("sandbox", lambda: {"agent": err("sandbox_failed")}, 3, "sandbox_failed", "infra_error"),
-    ("candidate", lambda: {"candidate": err("candidate_invalid")}, 3, "candidate_invalid", "infra_error"),
     ("testlaunch", lambda: {"test": err("test_launch_failed")}, 3, "test_launch_failed", "infra_error"),
     ("accounting", lambda: {"agent": err("accounting_error")}, 3, "accounting_error", "accounting_error"),
     ("accounting_status", lambda: {"agent": H.agent("accounting_error", None, None, 100)}, 3,
@@ -399,7 +398,9 @@ def test_condition_that_stops_the_run_never_starts_claude(tmp_path, sid, script,
     assert w.outcome.error == code
     rec = w.record()
     assert rec["error"] == code and rec["exit_code"] == exit_code
-    assert rec["result"] == ("budget_exhausted" if exit_code == 4 else "error")
+    # Ruling 50: an accounting violation is its own result, not a generic error.
+    expected = {"budget_exhausted": "budget_exhausted", "accounting_error": "accounting_error"}.get(code, "error")
+    assert rec["result"] == expected
     assert rec["darkbloom"]["status"] == status
     assert rec["claude"]["status"] == "not_started"
     assert rec["handoff_reason"] is None and rec["winner"] is None and rec["patch"] is None
@@ -407,6 +408,18 @@ def test_condition_that_stops_the_run_never_starts_claude(tmp_path, sid, script,
     assert w.patches == []
     assert w.all_workspaces_removed()
     assert all(h.stopped == 1 for h in w.handles)
+
+
+def test_an_invalid_candidate_is_an_agent_error_and_hands_off(tmp_path):
+    # Ruling 46: a tampered or invalid candidate is the agent's failure, so Claude gets the task.
+    # This row sat in STOPS as an infrastructure stop before review round 1.
+    w = H.World(tmp_path, d={"candidate": err("candidate_invalid")})
+    w.execute()
+    assert w.arms_run() == ["d", "c"]
+    rec = w.record()
+    assert rec["darkbloom"]["status"] == "agent_error"
+    assert rec["handoff_reason"] == "agent_error"
+    assert w.all_workspaces_removed()
 
 
 def test_price_failure_stops_before_any_agent(tmp_path):

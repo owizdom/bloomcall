@@ -41,6 +41,10 @@ _NON_SOURCE_SUFFIXES = frozenset(
 )
 _ARMS = ("d", "c")
 
+# Ruling 46 and 47: what create_workspace saw, keyed by the tree path: the exact bytes of the
+# tree's .git entry and the worktree's administration directory.
+_RECORDS = {}  # type: Dict[str, Tuple[bytes, Path]]
+
 
 # ------------------------------------------------------------------ git plumbing
 
@@ -187,6 +191,7 @@ def create_workspace(repo: Repository, run_dir: Path, arm: str) -> Workspace:
         proc = _git(repo.root, ["worktree", "add", "-q", "--detach", str(ws.root), repo.base])
         if proc.returncode != 0 or not ws.root.is_dir():
             raise BloomError("workspace_failed")
+        _record(ws)
     except BaseException as exc:
         try:
             remove_workspace(repo, ws)
@@ -196,6 +201,16 @@ def create_workspace(repo: Repository, run_dir: Path, arm: str) -> Workspace:
             raise BloomError("workspace_failed") from None
         raise
     return ws
+
+
+def _record(ws: Workspace) -> None:
+    dot = Path(ws.root) / ".git"
+    data = dot.read_bytes()
+    text = data.decode("utf-8", "replace")
+    if not text.startswith("gitdir:"):
+        raise BloomError("workspace_failed")
+    admin = Path(text.split(":", 1)[1].strip())
+    _RECORDS[str(ws.root)] = (data, admin)
 
 
 def _rmtree(path: Path) -> None:
@@ -215,19 +230,23 @@ def _rmtree(path: Path) -> None:
 
 def remove_workspace(repo: Repository, workspace: Workspace) -> None:
     root = Path(workspace.root)
-    admin = None
-    try:
-        text = (root / ".git").read_text()
-        if text.startswith("gitdir:"):
-            admin = Path(text.split(":", 1)[1].strip())
-    except (OSError, UnicodeDecodeError):
-        admin = None
+    recorded = _RECORDS.get(str(root))
+    admin = recorded[1] if recorded else None
+    if admin is None:
+        try:
+            text = (root / ".git").read_text()
+            if text.startswith("gitdir:"):
+                admin = Path(text.split(":", 1)[1].strip())
+        except (OSError, UnicodeDecodeError):
+            admin = None
     try:
         if root.exists() or admin is not None:
-            proc = _git(repo.root, ["worktree", "remove", "--force", str(root)])
-            if proc.returncode != 0:
+            proc = None
+            if recorded is None or _tree_entry_intact(root, recorded[0]):
+                proc = _git(repo.root, ["worktree", "remove", "--force", str(root)])
+            if proc is None or proc.returncode != 0:
                 _rmtree(root)
-                _drop_admin(repo, admin, root)
+                _drop_admin(repo, admin, root, trusted=recorded is not None)
         for p in (workspace.home, workspace.config, workspace.tmp):
             _rmtree(Path(p))
         try:
@@ -241,19 +260,37 @@ def remove_workspace(repo: Repository, workspace: Workspace) -> None:
     for p in (root, workspace.home, workspace.config, workspace.tmp):
         if os.path.lexists(str(p)):
             raise BloomError("cleanup_failed")
+    if admin is not None and recorded is not None and os.path.lexists(str(admin)):
+        raise BloomError("cleanup_failed")
+    _RECORDS.pop(str(root), None)
 
 
-def _drop_admin(repo: Repository, admin: Optional[Path], root: Path) -> None:
-    """Delete this attempt's own worktree administration entry, and nothing else."""
-    if admin is None or not admin.is_dir():
+def _tree_entry_intact(root: Path, data: bytes) -> bool:
+    dot = root / ".git"
+    try:
+        return (dot.is_file() and not dot.is_symlink() and dot.read_bytes() == data)
+    except OSError:
+        return False
+
+
+def _drop_admin(repo: Repository, admin: Optional[Path], root: Path,
+                trusted: bool = False) -> None:
+    """Delete this attempt's own worktree administration entry, and nothing else.
+
+    A trusted admin path is the one recorded at creation; it is deleted by path and the stale
+    registration is then dropped by name, without reading anything the agent could have written.
+    """
+    if admin is None or not os.path.lexists(str(admin)):
         return
     _gitdir, common = _git_dirs(repo.root)
     try:
         inside = (admin.resolve().parent == (common / "worktrees").resolve())
         pointer = (admin / "gitdir").read_text().strip()
     except OSError:
+        if trusted and admin.parent.resolve() == (common / "worktrees").resolve():
+            _rmtree(admin)
         return
-    if inside and os.path.realpath(pointer) == os.path.realpath(str(root / ".git")):
+    if inside and (trusted or os.path.realpath(pointer) == os.path.realpath(str(root / ".git"))):
         _rmtree(admin)
 
 
@@ -286,6 +323,9 @@ def _check_path(rel: str) -> None:
 
 def capture_candidate(repo: Repository, workspace: Workspace) -> Candidate:
     root = Path(workspace.root)
+    recorded = _RECORDS.get(str(root))
+    if recorded is not None and not _tree_entry_intact(root, recorded[0]):
+        raise BloomError("candidate_invalid")
     _gitdir, common = _git_dirs(root)
     scratch = tempfile.mkdtemp(prefix="bloomcall-capture-")
     try:
