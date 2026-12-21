@@ -436,7 +436,9 @@ def test_harmony_leak_ends_the_attempt_and_hands_off(make_world):
 
 def test_budget_too_small_for_one_darkbloom_request_stops_with_exit_4(make_world):
     w = make_world(d={"requests": 1}, c={"edits": {"calc.py": FIXED}})
-    code, out, err = w.run(w.argv("--budget", "0.005"))
+    # ruling 61: the fake agent's request (max_tokens 1000, a tiny body) reserves about 360
+    # microdollars, so the budget must sit below that to be too small for one request
+    code, out, err = w.run(w.argv("--budget", "0.0003"))
     assert code == 4, (out, err)
     assert w.provider.chat_requests == []
     assert w.control.by_arm("c") == []

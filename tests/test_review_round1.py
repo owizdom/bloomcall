@@ -375,8 +375,17 @@ PRICE = bc("contracts").Price(model="m", input_usd_per_token=Decimal("0.00000007
                               context_tokens=262144, max_output_tokens=32768)
 
 
-def reservation_microusd():
-    return bc("accounting").price_usage(PRICE, PRICE.context_tokens, 1000)
+def reservation_microusd(max_tokens=1000):
+    """Ruling 61: price_usage(price, min(context, upstream body bytes), clamped max_tokens), for the
+    request post_message sends, computed from the exact bytes the bridge builds for it."""
+    bridge = bc("bridge")
+    anthropic = {"model": "x", "max_tokens": max_tokens,
+                 "messages": [{"role": "user", "content": "hi"}]}
+    sent = bridge.clamp_max_tokens(bridge.to_openai(anthropic, PRICE.model),
+                                   PRICE.context_tokens, min(PRICE.max_output_tokens, 32768))
+    data = json.dumps(sent).encode("utf-8")
+    return bc("accounting").price_usage(PRICE, min(PRICE.context_tokens, len(data)),
+                                        sent["max_tokens"])
 
 
 def chat_body(content="all good", usage=(10, 5)):
@@ -397,6 +406,7 @@ class Upstream(object):
     def __init__(self, script):
         self.script = script
         self.chat_requests = 0
+        self.bodies = []  # raw upstream request bodies, in arrival order
         self.release = threading.Event()
         outer = self
 
@@ -408,7 +418,7 @@ class Upstream(object):
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
-                self.rfile.read(n)
+                outer.bodies.append(self.rfile.read(n))
                 outer.chat_requests += 1
                 entry = outer.script[min(outer.chat_requests, len(outer.script)) - 1]
                 if entry == "hang":
@@ -568,11 +578,13 @@ def test_after_a_denied_reservation_the_bridge_stays_shut_even_if_money_would_fi
 
 
 def test_budget_that_fits_the_price_lookup_but_not_one_request_stops_with_exit_4_and_no_claude(world):
-    """Rulings 48 to 50. 15000 microdollars is above Claude's 10000 minimum allowance and below one
-    Darkbloom reservation (18701). On HEAD the denial is an agent error and Claude is launched."""
-    assert reservation_microusd() > 15000 >= 10000
-    w = world(d={"requests": 1}, c={"edits": {"calc.py": FIXED}})
-    code, out, err = w.run(w.argv("--budget", "0.015"))
+    """Rulings 48 to 50 and 61. 11000 microdollars is above Claude's 10000 minimum allowance and
+    below one Darkbloom reservation for a request that asks for the model's full 32768 output
+    tokens (about 11475; a small max_tokens now reserves only a few hundred microdollars). On HEAD
+    the denial is an agent error and Claude is launched."""
+    assert reservation_microusd(32768) > 11000 >= 10000
+    w = world(d={"requests": 1, "max_tokens": 32768}, c={"edits": {"calc.py": FIXED}})
+    code, out, err = w.run(w.argv("--budget", "0.011"))
     assert w.provider.chat_requests == []
     assert code == 4, (code, out, err)
     assert w.control.by_arm("c") == [], "Claude was launched although Darkbloom could not be paid for"

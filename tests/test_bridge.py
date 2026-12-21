@@ -44,6 +44,7 @@ bridge = _Lazy("bloomcall.bridge")
 leak = _Lazy("bloomcall.leak")
 limits = _Lazy("bloomcall.limits")
 contracts = _Lazy("bloomcall.contracts")
+_accounting = _Lazy("bloomcall.accounting")
 
 
 def fixture(name):
@@ -54,13 +55,13 @@ def fixture(name):
 DARK_KEY = "sk-dark-SENTINEL-7f3a9c1e5b4d"
 ANTHROPIC_SENTINEL = "sk-ant-SENTINEL-2d8e4b6a90c1"
 
-# Reserved charge for a request with max_tokens 100 on this model:
-#   ceil((1000 * 0.000001 + 100 * 0.000002) * 1e6) = 1200 microdollars
-RESERVED = 1200
+# Ruling 61: a request reserves price_usage(price, min(context_tokens, upstream body bytes),
+# clamped max_tokens). RESERVED, below, is that figure for the default anth() request on this
+# model, computed from the exact upstream body the bridge builds for it.
 GOOD = {"id": "c1", "choices": [{"message": {"role": "assistant", "content": "ok"},
                                  "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 300, "completion_tokens": 50}}
-GOOD_CHARGE = 400  # 300 * 0.000001 + 50 * 0.000002 = 0.0004 USD
+        "usage": {"prompt_tokens": 60, "completion_tokens": 20}}
+GOOD_CHARGE = 100  # 60 * 0.000001 + 20 * 0.000002 = 0.0001 USD, below the request-sized reservation
 
 
 def make_price(**kw):
@@ -564,6 +565,49 @@ def anth(**kw):
     return b
 
 
+def upstream_bytes(price, anthropic_body):
+    """The exact bytes the bridge sends upstream for this Anthropic body."""
+    max_out = min(price.max_output_tokens, 32768)
+    openai_body = bridge.clamp_max_tokens(bridge.to_openai(anthropic_body, price.model),
+                                          price.context_tokens, max_out)
+    return json.dumps(openai_body).encode("utf-8")
+
+
+def reserved_for_bytes(price, data):
+    """Ruling 61, computed from the bytes sent: min(context, len(bytes)) in, clamped max_tokens out."""
+    sent = json.loads(data)
+    return _accounting.price_usage(price, min(price.context_tokens, len(data)), sent["max_tokens"])
+
+
+def reserved_for(price, anthropic_body):
+    return reserved_for_bytes(price, upstream_bytes(price, anthropic_body))
+
+
+def reserved_of(env, index=0):
+    """Reservation of the index-th upstream request the scripted server actually received."""
+    return reserved_for_bytes(env.price, env.stub.requests[index]["body"])
+
+
+RESERVED = reserved_for(make_price(), {"model": "claude-opus-5-5", "max_tokens": 100,
+                                       "messages": [{"role": "user", "content": "hi"}]})
+
+
+def leak_fixture():
+    """The leaked-markup reply, billed at GOOD's usage so the charge stays inside the
+    request-sized reservation (ruling 61); an over-reservation charge would latch instead."""
+    resp = fixture("harmony_leak_response.json")
+    resp["usage"] = dict(GOOD["usage"])
+    return resp
+
+
+def billed_like_good(name):
+    """A reply fixture billed at GOOD's usage, so its charge stays inside the request-sized
+    reservation (ruling 61) and the test exercises what it is about, not the over-charge latch."""
+    resp = fixture(name)
+    resp["usage"] = dict(GOOD["usage"])
+    return resp
+
+
 def post(env, body=None, path="/v1/messages", raw=None, headers=None, authed=True, timeout=20):
     conn = http.client.HTTPConnection(env.host, env.port, timeout=timeout)
     try:
@@ -1051,7 +1095,7 @@ class TestDeadline:
         assert elapsed < 5.0
         assert len(env.stub.requests) == 1
         # the interrupted request has no trustworthy usage: its reservation stays
-        assert env.guard.totals() == (0, RESERVED)
+        assert env.guard.totals() == (0, reserved_of(env))
 
 
 # --------------------------------------------------------------------------
@@ -1071,16 +1115,21 @@ class TestBridgeMoney:
         assert len(env.checkpoints) >= 1
         assert env.checkpoints[0] == 0
 
-    def test_reservation_is_context_window_times_input_plus_clamped_output(self, make_env):
+    def test_reservation_is_sized_by_the_upstream_body_bytes_plus_clamped_output(self, make_env):
         env = make_env([Reply(200, {"choices": GOOD["choices"]})])  # no usage at all
         post(env)
+        sent = env.stub.requests[0]["body"]
+        assert len(sent) < env.price.context_tokens  # the byte count is the bound here
+        assert env.guard.totals() == (0, _accounting.price_usage(env.price, len(sent), 100))
         assert env.guard.totals() == (0, RESERVED)
 
     def test_reservation_uses_the_clamped_output_limit(self, make_env):
         env = make_env([Reply(200, {"choices": GOOD["choices"]})])
         post(env, anth(max_tokens=64000))
-        # output is clamped to the model limit of 500: (1000 * 0.000001 + 500 * 0.000002) * 1e6
-        assert env.guard.totals() == (0, 2000)
+        # output is clamped to the model limit of 500, input is bounded by the body bytes
+        sent = env.stub.requests[0]["body"]
+        assert json.loads(sent)["max_tokens"] == 500
+        assert env.guard.totals() == (0, _accounting.price_usage(env.price, len(sent), 500))
 
     @pytest.mark.parametrize("weird", ["oops", [1, 2], 7, {"prompt_tokens": "x"},
                                        {"prompt_tokens": -5, "completion_tokens": 1}])
@@ -1089,19 +1138,19 @@ class TestBridgeMoney:
         resp["usage"] = weird
         env = make_env([Reply(200, resp)])
         post(env)  # must not raise inside the bridge
-        assert env.guard.totals() == (0, RESERVED)
+        assert env.guard.totals() == (0, reserved_of(env))
 
     def test_failed_call_keeps_its_reservation(self, make_env):
         env = make_env([Reply(400, {"error": "bad"})])
         post(env)
-        assert env.guard.totals() == (0, RESERVED)
-        assert env.guard.available() == env.limit - RESERVED
+        assert env.guard.totals() == (0, reserved_of(env))
+        assert env.guard.available() == env.limit - reserved_of(env)
 
     def test_every_physical_request_has_its_own_reservation(self, make_env):
         env = make_env([Reply(429, {"error": "slow"}), Reply(200, GOOD)])
         assert post(env)[0] == 200
         # the 429 keeps its reservation, the 200 settles at its usage
-        assert env.guard.totals() == (GOOD_CHARGE, RESERVED)
+        assert env.guard.totals() == (GOOD_CHARGE, reserved_of(env, 0))
         assert env.checkpoints[:1] == [0]
         assert env.checkpoints.count(1) >= 1  # the retry was reserved after the first request went out
 
@@ -1119,34 +1168,39 @@ class TestBridgeMoney:
         assert len(env.stub.requests) == 1
 
     def test_second_request_is_refused_when_unknown_exposure_leaves_no_room(self, make_env):
-        env = make_env([Reply(400, {"error": "bad"}), Reply(200, GOOD)], limit=2000)
-        post(env)  # fails, reservation 1200 stays
+        # room for one request and half of another
+        env = make_env([Reply(400, {"error": "bad"}), Reply(200, GOOD)],
+                       limit=RESERVED + RESERVED // 2)
+        post(env)  # fails, its request-sized reservation stays
         status, _, _, _ = post(env)
         assert status >= 400
         assert len(env.stub.requests) == 1
-        assert env.guard.totals() == (0, RESERVED)
+        assert env.guard.totals() == (0, reserved_of(env))
 
     def test_retry_that_does_not_fit_the_budget_is_not_sent(self, make_env):
-        env = make_env([Reply(429, {"error": "slow"}), Reply(200, GOOD)], limit=2000)
+        env = make_env([Reply(429, {"error": "slow"}), Reply(200, GOOD)],
+                       limit=RESERVED + RESERVED // 2)
         status, _, _, _ = post(env)
         assert status >= 400
         assert len(env.stub.requests) == 1
-        assert env.guard.totals() == (0, RESERVED)
+        assert env.guard.totals() == (0, reserved_of(env))
 
     def test_known_plus_reserved_never_exceeds_the_cap_over_many_requests(self, make_env):
-        env = make_env([Reply(200, GOOD)], limit=5000)
+        limit = 9 * GOOD_CHARGE + RESERVED
+        env = make_env([Reply(200, GOOD)], limit=limit)
         for _ in range(12):
             post(env)
             known, unknown = env.guard.totals()
-            assert known + unknown <= 5000
+            assert known + unknown <= limit
             assert env.guard.available() >= 0
-        # each success costs 400 but needs 1200 headroom: request i starts only if 400*i + 1200 <= 5000
+        # each success costs GOOD_CHARGE but needs RESERVED headroom:
+        # request k (from 0) starts only if GOOD_CHARGE * k + RESERVED <= limit, so k runs 0..9
         assert len(env.stub.requests) == 10
-        assert env.guard.totals() == (4000, 0)
+        assert env.guard.totals() == (10 * GOOD_CHARGE, 0)
 
     def test_handoff_shares_the_cap(self, make_env):
         env = make_env([Reply(400, {"error": "bad"})], limit=5000)
-        post(env)  # Darkbloom side leaves 1200 unknown
+        post(env)  # Darkbloom side leaves its request-sized reservation unknown
         # the Claude session holds all but 100 microdollars of what is left
         env.guard.reserve("c", env.guard.available() - 100)
         status, _, _, _ = post(env)
@@ -1161,7 +1215,7 @@ class TestBridgeMoney:
 
 class TestBridgeLeak:
     def test_leaked_markup_is_never_turned_into_a_tool_call(self, make_env):
-        env = make_env([Reply(200, fixture("harmony_leak_response.json")), Reply(200, GOOD)])
+        env = make_env([Reply(200, leak_fixture()), Reply(200, GOOD)])
         status, _, raw, _ = post(env, anth(tools=[
             {"name": "read", "description": "d", "input_schema": {"type": "object"}}]))
         assert status >= 400
@@ -1171,7 +1225,7 @@ class TestBridgeLeak:
         assert len(env.stub.requests) == 1  # not retried, not re-asked
 
     def test_leaked_markup_on_a_stream_request_is_never_a_tool_call(self, make_env):
-        env = make_env([Reply(200, fixture("harmony_leak_response.json"))])
+        env = make_env([Reply(200, leak_fixture())])
         status, _, raw, _ = post(env, anth(stream=True, tools=[
             {"name": "read", "description": "d", "input_schema": {"type": "object"}}]))
         text = raw.decode()
@@ -1182,25 +1236,25 @@ class TestBridgeLeak:
         assert len(env.stub.requests) == 1
 
     def test_a_leaked_reply_with_usage_is_a_paid_known_call(self, make_env):
-        env = make_env([Reply(200, fixture("harmony_leak_response.json"))])
+        env = make_env([Reply(200, leak_fixture())])
         post(env)
         assert env.guard.totals() == (GOOD_CHARGE, 0)
 
     def test_the_handle_reports_the_leak_so_the_attempt_can_end_as_agent_error(self, make_env):
-        env = make_env([Reply(200, fixture("harmony_leak_response.json"))])
+        env = make_env([Reply(200, leak_fixture())])
         assert env.handle.leak_detected is False
         post(env)
         assert env.handle.leak_detected is True
 
     def test_ordinary_prose_passes_through_and_is_not_flagged(self, make_env):
-        env = make_env([Reply(200, fixture("prose_response.json"))])
+        env = make_env([Reply(200, billed_like_good("prose_response.json"))])
         status, _, raw, _ = post(env)
         assert status == 200
         assert json.loads(raw)["content"][0]["text"].startswith("I renamed get_user")
         assert env.handle.leak_detected is False
 
     def test_prose_that_mentions_the_tokens_passes_through(self, make_env):
-        env = make_env([Reply(200, fixture("prose_mentions_tokens_response.json"))])
+        env = make_env([Reply(200, billed_like_good("prose_mentions_tokens_response.json"))])
         status, _, raw, _ = post(env)
         assert status == 200
         assert "<|channel|>" in json.loads(raw)["content"][0]["text"]
@@ -1216,7 +1270,7 @@ class TestBridgeLeak:
         assert env.handle.leak_detected is False
 
     def test_empty_tool_calls_list_with_markup_is_a_leak(self, make_env):
-        resp = fixture("harmony_leak_response.json")
+        resp = leak_fixture()
         resp["choices"][0]["message"]["tool_calls"] = []
         env = make_env([Reply(200, resp)])
         status, _, raw, _ = post(env)

@@ -357,7 +357,9 @@ def start_bridge(key: str, price: Price, spend: Any, deadline: float,
         remaining = deadline - clock()
         if remaining <= 0:
             return None, False, False
-        reserved = price_usage(price, price.context_tokens, reservation_tokens)
+        # RULINGS 61: no tokeniser yields more tokens than bytes, so the body's length bounds the input.
+        size = len(data) if isinstance(data, (bytes, bytearray)) else len(str(data).encode("utf-8"))
+        reserved = price_usage(price, min(price.context_tokens, size), reservation_tokens)
         if _latched():
             return None, False, False
         try:
