@@ -9,7 +9,7 @@
    "pricing": {"prompt": "0.000009", "completion": "0.000009", "image": "0", "request": "0", "input_cache_read": "0.000009"}
   },
   {
-   "id": "nvidia-nemotron-3.5-super",
+   "id": "qwen4-35b-a3b",
    "object": "model",
    "context_length": 262144,
    "max_output_length": 32768,

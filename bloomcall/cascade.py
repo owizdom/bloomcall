@@ -27,7 +27,7 @@ from .contracts import (
 )
 from .limits import SpendGuard
 
-MODEL_D = "nvidia-nemotron-3.5-super"
+MODEL_D = "qwen4-35b-a3b"  # RULINGS 65
 MODEL_C = "claude-opus-5-5"
 PRICE_TIMEOUT_SECONDS = 30.0
 

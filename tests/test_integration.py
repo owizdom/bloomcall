@@ -504,5 +504,5 @@ def test_end_to_end_run_prices_from_the_scripted_endpoint(make_world):
     assert code == 0, (out, err)
     assert w.provider.model_requests == 1
     price = w.record()["price"]
-    assert price["model"] == "nvidia-nemotron-3.5-super"
+    assert price["model"] == "qwen4-35b-a3b"
     assert price["input_usd_per_token"] == "7E-8" or float(price["input_usd_per_token"]) == 7e-8
