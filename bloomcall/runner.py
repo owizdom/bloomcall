@@ -45,13 +45,37 @@ def build_prompt(task: str, test: str) -> str:
 # ------------------------------------------------------------------ environments
 
 
+def _real_git_dir(workspace: Workspace) -> Optional[str]:
+    """A directory in the attempt's tmp holding one symlink, git, to the developer tools' real git.
+
+    /usr/bin/git is an xcrun launcher that cannot write its cache inside the sandbox and re-runs
+    xcodebuild on every call. Only git is redirected, so the user's python3 and the rest of
+    their PATH are untouched (RULINGS 64).
+    """
+    devbin = developer_bin()
+    if not devbin:
+        return None
+    real = os.path.join(devbin, "git")
+    if not os.path.isfile(real):
+        return None
+    target = os.path.join(str(workspace.tmp), ".bloomcall-bin")
+    try:
+        os.makedirs(target, exist_ok=True)
+        link = os.path.join(target, "git")
+        if os.path.islink(link) or os.path.exists(link):
+            os.remove(link)
+        os.symlink(real, link)
+    except OSError:
+        return None
+    return target
+
+
 def _base_env(workspace: Workspace) -> Dict[str, str]:
     env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
     env.setdefault("PATH", "/usr/bin:/bin")
-    devbin = developer_bin()
-    if devbin:  # RULINGS 62: the real developer tools ahead of the xcrun launchers
-        rest = [e for e in env["PATH"].split(os.pathsep) if e != devbin]
-        env["PATH"] = os.pathsep.join([devbin] + rest)
+    gitdir = _real_git_dir(workspace)
+    if gitdir:  # RULINGS 62, 64: the real git ahead of the xcrun launcher, and nothing else
+        env["PATH"] = os.pathsep.join([gitdir] + env["PATH"].split(os.pathsep))
     env["HOME"] = str(workspace.home)
     env["TMPDIR"] = str(workspace.tmp)
     return env

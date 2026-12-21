@@ -1,4 +1,4 @@
-"""Ruling 62: sandboxed children get the developer tools' real binaries first on PATH.
+"""Rulings 62 and 64: sandboxed children get the real git, not the xcrun launcher, first on PATH.
 
 On macOS /usr/bin/git and friends are xcrun launchers that cache their lookup in the user's temp
 directory. The sandbox denies that write, so every call re-ran xcodebuild to find the tool, which
@@ -50,25 +50,54 @@ def test_developer_dir_survives_a_missing_or_failing_xcode_select(mods, monkeypa
     assert sandbox._developer_dir() is None
 
 
-def test_child_path_starts_with_the_developer_bin(mods, tmp_path, monkeypatch):
+def _dev_with_git_and_python(tmp_path):
+    dev = tmp_path / "Developer"
+    bindir = dev / "usr" / "bin"
+    bindir.mkdir(parents=True)
+    for name in ("git", "python3"):
+        (bindir / name).write_text("#!/bin/sh\n")
+        (bindir / name).chmod(0o755)
+    return dev, bindir
+
+
+def test_child_path_puts_only_git_first(mods, tmp_path, monkeypatch):
+    """Ruling 64: the real git goes first through a one-entry directory, so the developer
+    directory's python3 and other tools never shadow the user's own."""
+    runner, sandbox = mods
+    dev, bindir = _dev_with_git_and_python(tmp_path)
+    monkeypatch.setattr(sandbox, "_developer_dir", lambda: str(dev))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    ws = make_ws(tmp_path)
+    env = runner._base_env(ws)
+    first, *rest = env["PATH"].split(os.pathsep)
+    assert rest == ["/usr/bin", "/bin"]
+    assert sorted(os.listdir(first)) == ["git"]
+    assert os.path.realpath(os.path.join(first, "git")) == os.path.realpath(str(bindir / "git"))
+    assert str(bindir) not in env["PATH"].split(os.pathsep)
+
+
+def test_the_users_python_still_comes_first(mods, tmp_path, monkeypatch):
+    """Ruling 64: found when the developer directory's python3 replaced the user's."""
+    import shutil
+    runner, sandbox = mods
+    dev, _bindir = _dev_with_git_and_python(tmp_path)
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    (mine / "python3").write_text("#!/bin/sh\n")
+    (mine / "python3").chmod(0o755)
+    monkeypatch.setattr(sandbox, "_developer_dir", lambda: str(dev))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(mine), "/usr/bin"]))
+    env = runner._base_env(make_ws(tmp_path))
+    assert shutil.which("python3", path=env["PATH"]) == str(mine / "python3")
+
+
+def test_no_git_directory_when_the_developer_directory_has_no_git(mods, tmp_path, monkeypatch):
     runner, sandbox = mods
     dev = tmp_path / "Developer"
     (dev / "usr" / "bin").mkdir(parents=True)
     monkeypatch.setattr(sandbox, "_developer_dir", lambda: str(dev))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    env = runner._base_env(make_ws(tmp_path))
-    assert env["PATH"].split(os.pathsep) == [str(dev / "usr" / "bin"), "/usr/bin", "/bin"]
-
-
-def test_child_path_is_not_given_the_developer_bin_twice(mods, tmp_path, monkeypatch):
-    runner, sandbox = mods
-    dev = tmp_path / "Developer"
-    (dev / "usr" / "bin").mkdir(parents=True)
-    devbin = str(dev / "usr" / "bin")
-    monkeypatch.setattr(sandbox, "_developer_dir", lambda: str(dev))
-    monkeypatch.setenv("PATH", os.pathsep.join(["/opt/tools", devbin, "/usr/bin"]))
-    env = runner._base_env(make_ws(tmp_path))
-    assert env["PATH"].split(os.pathsep) == [devbin, "/opt/tools", "/usr/bin"]
+    assert runner._base_env(make_ws(tmp_path))["PATH"] == "/usr/bin:/bin"
 
 
 def test_child_path_is_unchanged_without_a_developer_directory(mods, tmp_path, monkeypatch):
