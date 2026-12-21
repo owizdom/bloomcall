@@ -841,19 +841,30 @@ def _observe_upstream_timeouts(monkeypatch, port, replacement=0.3):
     return seen
 
 
-def test_a_provider_that_never_answers_is_abandoned_after_120_seconds_not_at_the_deadline(
+def test_a_provider_that_never_answers_is_abandoned_after_its_generation_allowance(
         bridge_env, monkeypatch):
-    """Ruling 53. On HEAD the request timeout is the whole time left to the deadline (1000 s here)."""
+    """Ruling 63 (replaces 53's fixed 120 s): 120 s plus max_tokens at 20 tokens a second,
+    so 1,000 requested tokens give 170 s when the deadline is further away."""
     env = bridge_env(["hang"], deadline_in=1000.0)
     seen = _observe_upstream_timeouts(monkeypatch, env.up.port)
-    assert post_message(env.handle) in (429, 500, 502, 503, 504, 529)
+    assert post_message(env.handle, max_tokens=1000) in (429, 500, 502, 503, 504, 529)
     assert seen, "no upstream connection was observed"
-    assert all(t == 120 for t in seen), seen
+    assert all(t == 170 for t in seen), seen
+
+
+def test_a_long_answer_is_given_time_to_finish(bridge_env, monkeypatch):
+    """Ruling 63: 8,000 requested tokens get 520 s, not 120 s. Found in Experiment 3, where
+    answers of 7,000 to 9,000 tokens took 106 to 119 s and longer ones were cut."""
+    env = bridge_env(["hang"], deadline_in=5000.0)
+    seen = _observe_upstream_timeouts(monkeypatch, env.up.port)
+    post_message(env.handle, max_tokens=8000)
+    assert seen
+    assert all(t == 520 for t in seen), seen
 
 
 def test_the_upstream_timeout_is_the_time_left_when_that_is_shorter_than_120_seconds(
         bridge_env, monkeypatch):
-    """Ruling 53: the smaller of 120 seconds and the time left."""
+    """Ruling 63: the smaller of the generation allowance and the time left."""
     env = bridge_env(["hang"], deadline_in=30.0)
     seen = _observe_upstream_timeouts(monkeypatch, env.up.port)
     post_message(env.handle)

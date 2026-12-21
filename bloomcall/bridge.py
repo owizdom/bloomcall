@@ -381,7 +381,10 @@ def start_bridge(key: str, price: Price, spend: Any, deadline: float,
         try:
             req = urllib.request.Request(url, data=data, method="POST", headers={
                 "Content-Type": "application/json", "Authorization": "Bearer " + key})
-            with opener.open(req, timeout=min(120, remaining)) as r:
+            # RULINGS 63: upstream is not streamed, so no byte arrives until generation ends.
+            # Allow 20 tokens a second for the requested output, below the slowest rate measured.
+            allowance = 120 + -(-int(reservation_tokens) // 20)
+            with opener.open(req, timeout=min(allowance, remaining)) as r:
                 http_status = r.status
                 parsed = json.loads(r.read().decode("utf-8"))
             if http_status == 200 and _usable(parsed):
