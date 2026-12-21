@@ -1,0 +1,18 @@
+Usage: bloomcall [--apply] [--max-turns N] [--timeout SECONDS] [--budget USD] --test COMMAND TASK
+
+Try Darkbloom first. Hand off to Claude on an agent error, no source change, or failing tests.
+
+Options:
+  --test COMMAND     Test command to run in each attempt's workspace.
+  --apply            Apply the winning patch to the current checkout.
+  --max-turns N      Agent turns per attempt (1-60; default: 60).
+  --timeout SECONDS  Wall time per attempt (1-1800; default: 1800).
+  --budget USD       Total spending limit (0.000001-100; default: 3.00).
+  --help             Show this help.
+  --version          Show the installed version.
+
+Environment:
+  DARKBLOOM_API_KEY  Required.
+  ANTHROPIC_API_KEY  Optional. Without it, run Darkbloom only.
+
+The repository must be clean. Changes are saved as a patch unless --apply is given.

@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Fake Claude Code for the round 2 runner tests. Never contacts any network.
+
+Behaviour comes from script.json beside this file. Keys, all optional:
+  result_json   str    written to stdout and flushed at once (a finished result document)
+  linger        float  seconds to stay alive after that (default 0: exit at once)
+  stamp_term    bool   on SIGTERM write time.monotonic() to $TMPDIR/term-at and exit 0
+Whatever the keys, the file $TMPDIR/ready is created once the handler is installed.
+"""
+import json
+import os
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+script = {}
+if os.path.exists(os.path.join(HERE, "script.json")):
+    with open(os.path.join(HERE, "script.json")) as fh:
+        script = json.load(fh)
+tmpdir = os.environ["TMPDIR"]
+
+
+def on_term(signum, frame):
+    with open(os.path.join(tmpdir, "term-at"), "w") as fh:
+        fh.write(repr(time.monotonic()))
+    os._exit(0)
+
+
+if script.get("stamp_term"):
+    signal.signal(signal.SIGTERM, on_term)
+if "result_json" in script:
+    sys.stdout.write(script["result_json"])
+    sys.stdout.flush()
+with open(os.path.join(tmpdir, "ready"), "w") as fh:
+    fh.write("1")
+end = time.monotonic() + float(script.get("linger", 0))
+while time.monotonic() < end:
+    time.sleep(0.01)

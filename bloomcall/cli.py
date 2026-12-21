@@ -1,0 +1,369 @@
+"""Command line layer: argument parsing, credentials, preflight, result lines."""
+import os
+import re
+import secrets
+import sys
+import time
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, TextIO, Tuple
+
+from bloomcall.contracts import (
+    ERRORS,
+    VERSION,
+    BloomError,
+    Credentials,
+    Limits,
+    Outcome,
+    Repository,
+    Request,
+    Services,
+)
+
+HELP = """\
+Usage: bloomcall [--apply] [--max-turns N] [--timeout SECONDS] [--budget USD] --test COMMAND TASK
+
+Try Darkbloom first. Hand off to Claude on an agent error, no source change, or failing tests.
+
+Options:
+  --test COMMAND     Test command to run in each attempt's workspace.
+  --apply            Apply the winning patch to the current checkout.
+  --max-turns N      Agent turns per attempt (1-60; default: 60).
+  --timeout SECONDS  Wall time per attempt (1-1800; default: 1800).
+  --budget USD       Total spending limit (0.000001-100; default: 3.00).
+  --help             Show this help.
+  --version          Show the installed version.
+
+Environment:
+  DARKBLOOM_API_KEY  Required.
+  ANTHROPIC_API_KEY  Optional. Without it, run Darkbloom only.
+
+The repository must be clean. Changes are saved as a patch unless --apply is given.
+"""
+
+NOTICE_NO_ANTHROPIC = "bloomcall: ANTHROPIC_API_KEY is missing; running Darkbloom only.\n"
+
+# Set by main before it calls execute; the real execute builds notify from it.
+_notice_stream = None  # type: Optional[TextIO]
+
+_VALUE_OPTIONS = {"--test": "test", "--max-turns": "turns", "--timeout": "timeout", "--budget": "budget"}
+_SWITCHES = {"--apply": "apply"}
+_DIGITS = re.compile(r"[0-9]+")
+_MONEY = re.compile(r"[0-9]+(?:\.[0-9]{1,6})?")
+
+
+def _fail(code: str) -> BloomError:
+    return BloomError(code)
+
+
+def _int_option(raw: str, low: int, high: int, code: str) -> int:
+    if not _DIGITS.fullmatch(raw):
+        raise _fail(code)
+    value = int(raw)
+    if value < low or value > high:
+        raise _fail(code)
+    return value
+
+
+def _budget_microusd(raw: str) -> int:
+    if not _MONEY.fullmatch(raw):
+        raise _fail("invalid_budget")
+    amount = Decimal(raw)
+    if amount < Decimal("0.000001") or amount > Decimal(100):
+        raise _fail("invalid_budget")
+    return int(amount * 1000000)
+
+
+def _text_ok(text: str, max_bytes: int) -> bool:
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+    return 0 < size <= max_bytes and text.strip() != ""
+
+
+def _scan(argv: Sequence[str]) -> Tuple[Dict[str, str], bool, Optional[str]]:
+    """Structural pass: returns (values, apply, task) or raises invalid_arguments."""
+    values = {}  # type: Dict[str, str]
+    apply_seen = False
+    positionals = []  # type: List[str]
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        i += 1
+        if tok == "--":
+            positionals.extend(argv[i:])
+            break
+        if tok.startswith("-") and tok != "-":
+            name, eq, inline = tok.partition("=")
+            if name in _SWITCHES and not eq:
+                if apply_seen:
+                    raise _fail("invalid_arguments")
+                apply_seen = True
+            elif name in _VALUE_OPTIONS:
+                key = _VALUE_OPTIONS[name]
+                if key in values:
+                    raise _fail("invalid_arguments")
+                if eq:
+                    values[key] = inline
+                else:
+                    if i >= n or argv[i].startswith("--"):
+                        raise _fail("invalid_arguments")
+                    values[key] = argv[i]
+                    i += 1
+            else:
+                raise _fail("invalid_arguments")
+        else:
+            positionals.append(tok)
+    if "test" not in values or len(positionals) != 1:
+        raise _fail("invalid_arguments")
+    return values, apply_seen, positionals[0]
+
+
+def parse_args(argv: Sequence[str]) -> Request:
+    """Parse a task invocation. The initial mode is cascade."""
+    values, apply_flag, task = _scan(argv)
+    assert task is not None
+    if not _text_ok(task, 32768):
+        raise _fail("invalid_task")
+    test = values["test"]
+    if not _text_ok(test, 8192):
+        raise _fail("invalid_test")
+    turns = _int_option(values.get("turns", "60"), 1, 60, "invalid_turns")
+    seconds = _int_option(values.get("timeout", "1800"), 1, 1800, "invalid_timeout")
+    budget = _budget_microusd(values.get("budget", "3.00"))
+    return Request(task=task, test=test, apply=apply_flag,
+                   limits=Limits(turns, seconds, budget), mode="cascade")
+
+
+# ---------------------------------------------------------------- credentials
+
+
+def _read_key_file(path: str) -> str:
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise _fail("unreadable_key_file")
+    if text.endswith("\n"):
+        text = text[:-1]
+    return text
+
+
+def _credentials(env: Mapping[str, str]) -> Credentials:
+    dark = env.get("DARKBLOOM_API_KEY", "")
+    if dark == "":
+        path = env.get("HEARTH_API_KEY_FILE", "")
+        if path != "":
+            dark = _read_key_file(path)
+    if dark.strip() == "":
+        raise _fail("missing_darkbloom_key")
+    if "\r" in dark or "\n" in dark:
+        raise _fail("invalid_key")
+    claude = env.get("ANTHROPIC_API_KEY", "")
+    if claude.strip() == "":
+        claude_key = None  # type: Optional[str]
+    else:
+        if "\r" in claude or "\n" in claude:
+            raise _fail("invalid_key")
+        claude_key = claude
+    return Credentials(darkbloom=dark, anthropic=claude_key)
+
+
+def _check_secrets(request: Request, cred: Credentials) -> None:
+    for key in (cred.darkbloom, cred.anthropic):
+        if key and (key in request.task or key in request.test):
+            raise _fail("secret_detected")
+
+
+# ------------------------------------------------------------------- services
+
+
+TEST_URL_VARIABLE = "BLOOMCALL_TEST_DARKBLOOM_URL"
+
+
+def production_services(env: Optional[Mapping[str, str]] = None) -> Services:
+    """Wire the real implementations. Modules from later tracks load here, not at import.
+
+    A non-empty BLOOMCALL_TEST_DARKBLOOM_URL in env replaces Darkbloom's base URL and marks the
+    run record with test_endpoint true. The variable is read from env only.
+    """
+    test_url = (env or {}).get(TEST_URL_VARIABLE) or None
+    try:
+        import importlib
+
+        def mod(name: str) -> Any:
+            return importlib.import_module("bloomcall." + name)
+
+        workspace, bridge, runner = mod("workspace"), mod("bridge"), mod("runner")
+        limits, records = mod("limits"), mod("records")
+        fetch_price, start_bridge, store_record = (
+            bridge.fetch_price, bridge.start_bridge, records.store_record)
+        if test_url is not None:
+            def fetch_price(model, key, timeout, _f=bridge.fetch_price):  # type: ignore
+                return _f(model, key, timeout, base_url=test_url)
+
+            def start_bridge(key, price, spend, deadline, clock,  # type: ignore
+                             _f=bridge.start_bridge):
+                return _f(key, price, spend, deadline, clock, base_url=test_url)
+
+        def store_record(run_dir, record, _f=records.store_record):  # type: ignore
+            return _f(run_dir, dict(record, test_endpoint=test_url is not None))
+
+        return Services(
+            inspect_repository=workspace.inspect_repository,
+            create_workspace=workspace.create_workspace,
+            capture_candidate=workspace.capture_candidate,
+            apply_candidate=workspace.apply_candidate,
+            remove_workspace=workspace.remove_workspace,
+            fetch_price=fetch_price,
+            start_bridge=start_bridge,
+            run_agent=runner.run_agent,
+            run_test=runner.run_test,
+            claude_allowance=limits.claude_allowance,
+            create_run=records.create_run,
+            store_record=store_record,
+            store_patch=records.store_patch,
+            monotonic=time.monotonic,
+            utcnow=lambda: datetime.now(timezone.utc),
+            new_run_id=lambda: secrets.token_hex(16),
+        )
+    except (ImportError, AttributeError):
+        raise BloomError("internal_error")
+
+
+def execute(request: Request, repo: Repository, credentials: Credentials,
+            run_dir: Path, services: Services) -> Outcome:
+    """Thin wrapper; the cascade module is imported only when a run starts."""
+    import importlib
+
+    cascade = importlib.import_module("bloomcall.cascade")
+    stream = _notice_stream
+
+    def notify(message: str) -> None:
+        if stream is None:
+            return
+        line = message if message.startswith("bloomcall: ") else "bloomcall: " + message
+        stream.write(line if line.endswith("\n") else line + "\n")
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+    return cascade.execute(request, repo, credentials, run_dir, services, notify=notify)
+
+
+# --------------------------------------------------------------------- output
+
+
+def _error_line(code: str) -> Tuple[int, str]:
+    if code not in ERRORS:
+        code = "internal_error"
+    exit_code, text = ERRORS[code]
+    return exit_code, "bloomcall: " + text + "\n"
+
+
+def _usd(micro: int) -> str:
+    return "$%d.%06d" % (micro // 1000000, micro % 1000000)
+
+
+_RESULT_TEXT = {
+    "unresolved": "unresolved",
+    "budget_exhausted": "budget exhausted",
+    "error": "error",
+    "apply_failed": "patch not applied",
+    "cancelled": "cancelled",
+}
+
+
+def _result_text(record: Mapping[str, Any]) -> str:
+    result = record.get("result")
+    if result == "resolved":
+        return "resolved by Claude" if record.get("winner") == "claude" else "resolved by Darkbloom"
+    return _RESULT_TEXT.get(str(result), "error")
+
+
+def _unknown(block: Mapping[str, Any]) -> int:
+    return int(block.get("unknown_microusd") or 0) + int(block.get("active_microusd") or 0)
+
+
+def _result_lines(record: Mapping[str, Any]) -> str:
+    d, c, cost = record["darkbloom"], record["claude"], record["cost"]
+    run_dir = "~/.local/state/bloomcall/runs/" + str(record["run_id"])
+    out = [
+        "Darkbloom: %s; cost %s; unknown up to %s"
+        % (d["status"], _usd(int(d["known_microusd"])), _usd(_unknown(d))),
+        "Claude: %s; cost %s; unknown up to %s"
+        % (c["status"], _usd(int(c["known_microusd"])), _usd(_unknown(c))),
+        "Total: %s; unknown up to %s; budget %s"
+        % (_usd(int(cost["known_microusd"])), _usd(_unknown(cost)),
+           _usd(int(record["limits"]["budget_microusd"]))),
+        "Result: " + _result_text(record),
+    ]
+    patch = record.get("patch")
+    if patch:
+        out.append("Patch: " + run_dir + "/change.patch")
+        if patch.get("applied"):
+            out.append("Applied: yes")
+    out.append("Record: " + run_dir + "/run.json")
+    return "".join(line + "\n" for line in out)
+
+
+def main(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    stdout: TextIO,
+    stderr: TextIO,
+    services: Optional[Services] = None
+) -> int:
+    """Public CLI seam. Returns the process exit code."""
+    global _notice_stream
+    try:
+        argv = list(argv)
+        if argv == ["--help"]:
+            stdout.write(HELP)
+            return 0
+        if argv == ["--version"]:
+            stdout.write("bloomcall " + VERSION + "\n")
+            return 0
+        request = parse_args(argv)
+        creds = _credentials(env)
+        _check_secrets(request, creds)
+        if creds.anthropic is None:
+            request = Request(request.task, request.test, request.apply,
+                              request.limits, "darkbloom_only")
+            stderr.write(NOTICE_NO_ANTHROPIC)
+        if services is None:
+            services = production_services(env)
+        repo = services.inspect_repository(cwd)
+        home = env.get("HOME") or os.path.expanduser("~")
+        state_root = Path(home) / ".local" / "state" / "bloomcall" / "runs"
+        run_dir = services.create_run(state_root, services.new_run_id())
+        _notice_stream = stderr
+        outcome = execute(request, repo, creds, run_dir, services)
+        return _report(outcome, stdout, stderr)
+    except BloomError as exc:
+        exit_code, line = _error_line(exc.code)
+        stderr.write(line)
+        return exit_code
+    except Exception:
+        stderr.write(_error_line("internal_error")[1])
+        return 3
+
+
+def _report(outcome: Outcome, stdout: TextIO, stderr: TextIO) -> int:
+    if outcome.record is not None:
+        stdout.write(_result_lines(outcome.record))
+    if outcome.error:
+        stderr.write(_error_line(outcome.error)[1])
+    return outcome.exit_code
+
+
+def entrypoint() -> None:
+    sys.exit(main(sys.argv[1:], cwd=Path.cwd(), env=os.environ,
+                  stdout=sys.stdout, stderr=sys.stderr))

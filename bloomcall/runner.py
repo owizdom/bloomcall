@@ -1,0 +1,380 @@
+"""Run Claude Code headless and the user's test command, each in its own process group.
+
+Spec 0009 sections 4.6, 4.7 and 4.9, RULINGS 25, 34 to 37 and 42. Every child leads a new
+process group, runs under the sandbox, gets a minimal environment and a null stdin. The group
+is stopped with SIGTERM, then SIGKILL after at most two seconds, at the deadline, on any
+exception (KeyboardInterrupt is re-raised) and after a normal exit.
+"""
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from decimal import Decimal, InvalidOperation
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+from .contracts import (AgentResult, BloomError, Credentials, Request, TestResult,
+                        Workspace)
+from .limits import claude_allowance
+from .sandbox import developer_bin, sandbox_argv
+
+MODEL = "claude-opus-5-5"
+GRACE_SECONDS = 2.0
+MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+_ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "USER", "LOGNAME")
+_SANDBOX_EXIT = 71  # sandbox-exec could not apply the profile or exec the program
+
+
+def build_prompt(task: str, test: str) -> str:
+    return (
+        "%s\n"
+        "\n"
+        "The repository is in the current directory.\n"
+        "Resolve the task by editing the repository.\n"
+        "The test command is:\n"
+        "%s\n"
+        "Do not commit, push, or change Git configuration.\n"
+        "Do not weaken or delete tests to make them pass.\n"
+    ) % (task, test)
+
+
+# ------------------------------------------------------------------ environments
+
+
+def _real_git_dir(workspace: Workspace) -> Optional[str]:
+    """A directory in the attempt's tmp holding one symlink, git, to the developer tools' real git.
+
+    /usr/bin/git is an xcrun launcher that cannot write its cache inside the sandbox and re-runs
+    xcodebuild on every call. Only git is redirected, so the user's python3 and the rest of
+    their PATH are untouched (RULINGS 64).
+    """
+    devbin = developer_bin()
+    if not devbin:
+        return None
+    real = os.path.join(devbin, "git")
+    if not os.path.isfile(real):
+        return None
+    target = os.path.join(str(workspace.tmp), ".bloomcall-bin")
+    try:
+        os.makedirs(target, exist_ok=True)
+        link = os.path.join(target, "git")
+        if os.path.islink(link) or os.path.exists(link):
+            os.remove(link)
+        os.symlink(real, link)
+    except OSError:
+        return None
+    return target
+
+
+def _base_env(workspace: Workspace) -> Dict[str, str]:
+    env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
+    env.setdefault("PATH", "/usr/bin:/bin")
+    gitdir = _real_git_dir(workspace)
+    if gitdir:  # RULINGS 62, 64: the real git ahead of the xcrun launcher, and nothing else
+        env["PATH"] = os.pathsep.join([gitdir] + env["PATH"].split(os.pathsep))
+    env["HOME"] = str(workspace.home)
+    env["TMPDIR"] = str(workspace.tmp)
+    return env
+
+
+def _agent_env(arm: str, workspace: Workspace, credentials: Credentials, bridge: Any) -> Dict[str, str]:
+    env = _base_env(workspace)
+    env["CLAUDE_CONFIG_DIR"] = str(workspace.config)
+    # Claude Code keeps scratch files under CLAUDE_CODE_TMPDIR; without it, it uses
+    # /tmp/claude-<uid>, which the sandbox denies (found on the first live run).
+    env["CLAUDE_CODE_TMPDIR"] = str(workspace.tmp)
+    env["TMPPREFIX"] = str(workspace.tmp / "zsh")
+    env["DISABLE_TELEMETRY"] = "1"
+    env["DISABLE_AUTOUPDATER"] = "1"
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
+    if arm == "d":
+        env["ANTHROPIC_BASE_URL"] = bridge.url
+        env["ANTHROPIC_API_KEY"] = bridge.client_key
+    else:
+        if not credentials.anthropic:
+            raise BloomError("agent_launch_failed")
+        env["ANTHROPIC_API_KEY"] = credentials.anthropic
+    return env
+
+
+def _test_env(workspace: Workspace) -> Dict[str, str]:
+    return _base_env(workspace)
+
+
+def _micro_string(microusd: int) -> str:
+    return "%d.%06d" % divmod(int(microusd), 1000000)
+
+
+def _claude_budget(spend: Any) -> int:
+    """The session allowance in microdollars for the c arm (RULINGS 43).
+
+    The cascade sets spend.claude_budget_microusd before launching; without it the allowance
+    is derived from available().
+    """
+    budget = getattr(spend, "claude_budget_microusd", None)
+    if isinstance(budget, int) and not isinstance(budget, bool):
+        return budget
+    return claude_allowance(spend.available())[0]
+
+
+# ------------------------------------------------------------------ process supervision
+
+
+def _killpg(pgid: int, sig: int) -> bool:
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _stop_group(proc: "subprocess.Popen") -> None:
+    """SIGTERM the group, wait at most two seconds for every member, then SIGKILL."""
+    pgid = proc.pid
+    if _killpg(pgid, signal.SIGTERM):
+        end = time.monotonic() + GRACE_SECONDS
+        while time.monotonic() < end:
+            proc.poll()
+            if not _killpg(pgid, 0):
+                break
+            time.sleep(0.02)
+    _killpg(pgid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+def _launch(argv: List[str], cwd: str, env: Dict[str, str], stdout: Any, stderr: Any,
+            code: str, child_mask: Any = ()) -> "subprocess.Popen":
+    def unmask() -> None:  # the child must not inherit the blocked signals
+        signal.pthread_sigmask(signal.SIG_SETMASK, child_mask)
+
+    try:
+        return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=stdout, stderr=stderr, start_new_session=True,
+                                preexec_fn=unmask)
+    except (OSError, ValueError):
+        raise BloomError(code) from None
+
+
+def _run_child(argv: List[str], cwd: str, env: Dict[str, str], stdout: Any, stderr: Any,
+               code: str, deadline: float, clock: Callable[[], float],
+               halt: Optional[Callable[[], bool]] = None) -> Tuple["subprocess.Popen", bool]:
+    """Spawn the child with SIGINT and SIGTERM blocked, restore the mask once the child is under
+    the supervising try block (RULINGS 52), and wait. Returns (process, deadline expired)."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
+    restored = [False]
+
+    def restore() -> None:
+        if not restored[0]:
+            restored[0] = True
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+    try:
+        proc = _launch(argv, cwd, env, stdout, stderr, code, previous)
+        expired = _supervise(proc, deadline, clock, halt, restore)
+    finally:
+        restore()
+    return proc, expired
+
+
+def _supervise(proc: "subprocess.Popen", deadline: float, clock: Callable[[], float],
+               halt: Optional[Callable[[], bool]] = None,
+               restore: Optional[Callable[[], None]] = None) -> bool:
+    """Wait for the child, the deadline or a halt request. True when the deadline expired.
+
+    The group is always stopped before this returns or raises.
+    """
+    expired = False
+    try:
+        if restore is not None:
+            restore()
+        while True:
+            if halt is not None and halt():
+                break
+            remaining = deadline - clock()
+            if remaining <= 0:
+                expired = proc.poll() is None
+                break
+            try:
+                proc.wait(timeout=min(remaining, 0.1 if halt is not None else 0.25))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        _stop_group(proc)
+    return expired
+
+
+def _elapsed_ms(start: float, clock: Callable[[], float]) -> int:
+    return max(0, int((clock() - start) * 1000))
+
+
+def _sandbox_refused(code: Optional[int], errfile: Any) -> bool:
+    if code != _SANDBOX_EXIT:
+        return False
+    try:
+        errfile.seek(0)
+        head = errfile.read(512)
+    except OSError:
+        return False
+    return head.startswith(b"sandbox-exec:")
+
+
+# ------------------------------------------------------------------ agent
+
+
+def _parse_result(text: str) -> Optional[Dict[str, Any]]:
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(obj, list):
+        results = [x for x in obj if isinstance(x, dict) and x.get("type") == "result"]
+        obj = results[-1] if results else None
+    if not isinstance(obj, dict) or obj.get("type") != "result":
+        return None
+    if not isinstance(obj.get("is_error"), bool):
+        return None
+    return obj
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _cost_microusd(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        micro = (Decimal(str(value)) * 1000000).to_integral_value(rounding="ROUND_CEILING")
+    except InvalidOperation:
+        return None
+    return int(micro) if micro >= 0 else None
+
+
+def _latch(bridge: Any, name: str) -> bool:
+    flag = getattr(bridge, name, False)
+    if callable(flag):
+        flag = flag()
+    return flag is True
+
+
+def _leak_detected(bridge: Any) -> bool:
+    return _latch(bridge, "leak_detected")
+
+
+LATCH_GRACE = 0.5
+
+
+def _latch_halt(bridge: Any, clock: Callable[[], float]) -> Callable[[], bool]:
+    """Halt once a latch has been set for LATCH_GRACE seconds, so the 529 that answers the
+    request that set it reaches the agent first."""
+    seen = []  # type: List[float]
+
+    def halt() -> bool:
+        if not any(_latch(bridge, n) for n in ("accounting_error", "budget_denied", "leak_detected")):
+            return False
+        if not seen:
+            seen.append(clock())
+        return clock() - seen[0] >= LATCH_GRACE
+
+    return halt
+
+
+def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Credentials,
+              bridge: Any, spend: Any, deadline: float,
+              clock: Callable[[], float]) -> AgentResult:
+    if arm not in ("d", "c"):
+        raise BloomError("agent_launch_failed")
+    if arm == "d" and bridge is None:
+        raise BloomError("agent_launch_failed")
+    start = clock()
+    if deadline - start <= 0:
+        return AgentResult("wall_limit", None, None, 0, None)
+    env = _agent_env(arm, workspace, credentials, bridge)
+    claude = shutil.which("claude", path=env["PATH"])
+    if claude is None:
+        raise BloomError("agent_launch_failed")
+    argv = [claude, "-p", build_prompt(request.task, request.test), "--bare",
+            "--output-format", "json", "--max-turns", str(request.limits.turns),
+            "--allowedTools", "Bash", "Edit", "Write", "Read", "Glob", "Grep", "MultiEdit", "TodoWrite",
+            "--model", MODEL,
+            "--disallowedTools", "WebSearch", "WebFetch"]
+    port = None
+    if arm == "c":
+        argv += ["--max-budget-usd", _micro_string(_claude_budget(spend))]
+    else:
+        port = urlsplit(bridge.url).port
+    command = sandbox_argv(arm, workspace, argv, bridge_port=port)
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc, expired = _run_child(command, str(workspace.root), env, out, err,
+                                   "agent_launch_failed", deadline, clock,
+                                   _latch_halt(bridge, clock) if arm == "d" else None)
+        elapsed = _elapsed_ms(start, clock)
+        code = proc.returncode
+        if _sandbox_refused(code, err):
+            raise BloomError("sandbox_failed")
+        out.seek(0)
+        text = out.read(MAX_OUTPUT_BYTES).decode("utf-8", "replace")
+    if _latch(bridge, "accounting_error"):
+        return AgentResult("accounting_error", code, None, elapsed, None)
+    if _latch(bridge, "budget_denied"):
+        return AgentResult("budget_limit", code, None, elapsed, None)
+    parsed = _parse_result(text)
+    turns = None  # type: Optional[int]
+    reported = None  # type: Optional[int]
+    if parsed is not None:
+        turns = _int_or_none(parsed.get("num_turns"))
+        if arm == "c":
+            reported = _cost_microusd(parsed.get("total_cost_usd"))
+    if parsed is not None and parsed.get("subtype") == "error_max_turns":
+        status = "turn_limit"
+    elif expired:
+        return AgentResult("wall_limit", code, None, elapsed, None)
+    elif arm == "d" and _leak_detected(bridge):
+        status = "tool_leak"
+    elif parsed is None or code != 0 or parsed["is_error"] or parsed.get("subtype") != "success":
+        status = "agent_error"
+    else:
+        status = "completed"
+    return AgentResult(status, code, turns, elapsed, reported)
+
+
+# ------------------------------------------------------------------ tests
+
+
+def run_test(command: str, workspace: Workspace, deadline: float,
+             clock: Callable[[], float]) -> TestResult:
+    start = clock()
+    if deadline - start <= 0:
+        return TestResult("timeout", None, 0)
+    argv = sandbox_argv("test", workspace, ["/bin/sh", "-c", command])
+    with tempfile.TemporaryFile() as err:
+        proc, expired = _run_child(argv, str(workspace.root), _test_env(workspace),
+                                   subprocess.DEVNULL, err, "test_launch_failed", deadline, clock)
+        elapsed = _elapsed_ms(start, clock)
+        code = proc.returncode
+        if not expired and _sandbox_refused(code, err):
+            raise BloomError("sandbox_failed")
+    if expired:
+        return TestResult("timeout", None, elapsed)
+    if code == 0:
+        return TestResult("passed", 0, elapsed)
+    return TestResult("failed", code, elapsed)
+
+
+__all__ = ["build_prompt", "run_agent", "run_test"]

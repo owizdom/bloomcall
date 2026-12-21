@@ -1,0 +1,12 @@
+{
+  "Makefile": "test:\n\tpython3 -m unittest\n",
+  "README.md": "# demo\n",
+  "config.toml": "[demo]\nname = \"demo\"\n",
+  ".gitignore": "__pycache__/\n*.pyc\n.pytest_cache/\n.cache/\n",
+  "src/parser.py": "def parse(text):\n    return text.split()\n",
+  "src/old.py": "OLD = True\n",
+  "src/util.py": "def util():\n    return 1\n",
+  "tests/test_parser.py": "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertTrue(True)\n",
+  "docs/guide.md": "guide\n",
+  "a/b/keep.txt": "keep\n"
+}

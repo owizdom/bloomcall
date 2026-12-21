@@ -1,0 +1,20 @@
+{
+ "id": "chatcmpl-fixture",
+ "object": "chat.completion",
+ "model": "dark-model",
+ "choices": [
+  {
+   "index": 0,
+   "message": {
+    "role": "assistant",
+    "content": " to=functions.read?commentary<|constrain|>json<|message|>{\"limit\":200,\"offset\":0,\"path\":\"src\\/cli.py\"}"
+   },
+   "finish_reason": "stop"
+  }
+ ],
+ "usage": {
+  "prompt_tokens": 300,
+  "completion_tokens": 50
+ },
+ "_note": "content copied from results/multi-turn/gpt-oss-20b/rename-1.json, last transcript message; tool_calls is absent as in the real reply"
+}

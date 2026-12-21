@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Integration stand-in for the Claude Code executable.
+
+Copied by tests/test_integration.py into a private bin directory together with
+fake_agent.py (a copy of tests/fixtures/agent/claude) and config.json. Inside the sandbox
+it cannot write outside its workspace, so it talks to the test over a Unix socket named in
+config.json: it announces the launch, receives the script for this launch, optionally sends
+upstream requests through the bridge (the Darkbloom arm only), runs the scripted fake agent
+with that script, and reports its end.
+
+Script keys beyond the fake agent's own: requests (int), the number of POST /v1/messages the
+Darkbloom arm sends to ANTHROPIC_BASE_URL with ANTHROPIC_API_KEY as x-api-key.
+"""
+import json
+import os
+import socket
+import sys
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+with open(os.path.join(HERE, "config.json")) as fh:
+    CFG = json.load(fh)
+
+
+def rpc(message):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(CFG["socket"])
+    sock.sendall((json.dumps(message) + "\n").encode("utf-8"))
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    sock.close()
+    return json.loads(data.decode("utf-8")) if data.strip() else {}
+
+
+arm = "d" if "ANTHROPIC_BASE_URL" in os.environ else "c"
+tmpdir = os.environ["TMPDIR"]
+script = rpc({"event": "launch", "arm": arm, "argv": sys.argv, "cwd": os.getcwd(),
+              "env": dict(os.environ)})
+
+statuses = []
+for i in range(int(script.get("requests", 0))):
+    body = json.dumps({"model": "claude-opus-5-5", "max_tokens": int(script.get("max_tokens", 1000)),
+                       "messages": [{"role": "user", "content": "request %d" % (i + 1)}]})
+    req = urllib.request.Request(
+        os.environ["ANTHROPIC_BASE_URL"].rstrip("/") + "/v1/messages",
+        data=body.encode("utf-8"), method="POST",
+        headers={"content-type": "application/json", "x-api-key": os.environ["ANTHROPIC_API_KEY"]})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            statuses.append(resp.status)
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        statuses.append(exc.code)
+    except Exception:
+        statuses.append(-1)
+
+with open(os.path.join(tmpdir, "script.json"), "w") as fh:
+    json.dump(script, fh)
+
+fake = os.path.join(tmpdir, "claude-fake")  # the fake reads script.json beside this path
+with open(os.path.join(HERE, "fake_agent.py")) as fh:
+    source = fh.read()
+code = 0
+try:
+    exec(compile(source, fake, "exec"), {"__name__": "__main__", "__file__": fake})
+except SystemExit as exc:
+    code = exc.code if isinstance(exc.code, int) else 0
+sys.stdout.flush()
+
+child = None
+try:
+    with open(os.path.join(tmpdir, "child.pid")) as fh:
+        child = int(fh.read().strip())
+except (OSError, ValueError):
+    pass
+rpc({"event": "finish", "arm": arm, "base": os.path.dirname(os.getcwd()), "statuses": statuses,
+     "child": child})
+sys.exit(code)
