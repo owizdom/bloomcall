@@ -12,6 +12,7 @@ and the run record are denied; the network depends on the arm:
 import os
 import pwd
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -124,6 +125,32 @@ def _git_locations(root: Path):
     return _real(str(checkout)), _real(str(common))
 
 
+def _developer_dir() -> Optional[str]:
+    """The selected developer directory, asked once outside the sandbox. None when there is none."""
+    try:
+        done = subprocess.run(["/usr/bin/xcode-select", "-p"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    return done.stdout.decode("utf-8", "replace").strip() or None
+
+
+def developer_bin() -> Optional[str]:
+    """usr/bin under the developer directory: the real git, python3 and compilers.
+
+    /usr/bin/git and its neighbours are xcrun launchers that cache their lookup in the user's
+    temp directory. The sandbox denies that write, so each call would re-run xcodebuild to find
+    the tool (RULINGS 62). Children get this directory ahead of /usr/bin instead.
+    """
+    path = _developer_dir()
+    if not path or not os.path.isabs(path):
+        return None
+    candidate = os.path.join(path, "usr", "bin")
+    return candidate if os.path.isdir(candidate) else None
+
+
 def _tool_dirs(home: str) -> List[str]:
     """Read-only toolchain locations: PATH entries, the interpreters' prefixes, uv's store."""
     dirs = []  # type: List[str]
@@ -153,6 +180,7 @@ def _tool_dirs(home: str) -> List[str]:
         if name != "claude" and os.path.basename(os.path.dirname(target)) == "bin":
             add(os.path.dirname(os.path.dirname(target)))
     add(os.path.join(home, ".local", "share", "uv"))
+    add(developer_bin())
     return dirs
 
 

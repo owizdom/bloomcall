@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from .contracts import (AgentResult, BloomError, Credentials, Request, TestResult,
                         Workspace)
 from .limits import claude_allowance
-from .sandbox import sandbox_argv
+from .sandbox import developer_bin, sandbox_argv
 
 MODEL = "claude-opus-5-5"
 GRACE_SECONDS = 2.0
@@ -48,6 +48,10 @@ def build_prompt(task: str, test: str) -> str:
 def _base_env(workspace: Workspace) -> Dict[str, str]:
     env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
     env.setdefault("PATH", "/usr/bin:/bin")
+    devbin = developer_bin()
+    if devbin:  # RULINGS 62: the real developer tools ahead of the xcrun launchers
+        rest = [e for e in env["PATH"].split(os.pathsep) if e != devbin]
+        env["PATH"] = os.pathsep.join([devbin] + rest)
     env["HOME"] = str(workspace.home)
     env["TMPDIR"] = str(workspace.tmp)
     return env
