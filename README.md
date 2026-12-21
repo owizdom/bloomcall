@@ -6,7 +6,7 @@ Experiments on one question: can the work coding agents do run on Darkbloom, the
 |---|---|---|
 | 1 | Can Darkbloom's models run an agent loop? | Done, below |
 | 2 | Does starting a coding agent on Darkbloom and handing off to Claude save money? | Done, below |
-| 3 | Does that saving hold on private code no model has seen, using the tool below? | Planned |
+| 3 | On fresh code, can a Darkbloom model do the work Claude does? | Done, below |
 
 ## The tool
 
@@ -39,7 +39,22 @@ What it will not do:
 
 About `--budget`: the tool never starts a request or a session whose worst-case cost does not fit under the budget. It cannot stop a provider from billing more than the limit it was given. If that happens the run stops at once and the record shows the real amount.
 
-Status: 873 offline tests cover the tool, with the agent and both providers scripted. It has not yet been run against the live services; Experiment 3 is that run. It needs macOS and Claude Code on your PATH. Darkbloom attempts can be slow: the median in Experiment 2 was 247 seconds against Claude's 30. Use it on code you can afford to have an agent modify.
+Status: 972 offline tests cover the tool, and Experiment 3 ran it against the live services. The default Darkbloom model is qwen4-35b-a3b. It needs macOS and Claude Code on your PATH. Use it on code you can afford to have an agent modify.
+
+## Experiment 3: on fresh code, qwen4 on Darkbloom matched Claude at 2.5% of the cost
+
+Eight tasks were cut from commits made after both models' training cutoffs. Each task is a commit that added tests and the code that passes them: the agent gets the code from before the commit plus the new tests, and must make them pass without editing the tests. Every task was checked to fail before and pass with the real fix. Both sides ran through the tool above, with the same prompt, sandbox and limits.
+
+| Agent | Tests passed | Mean cost per task | Median time |
+|---|---|---|---|
+| qwen4-35b-a3b on Darkbloom | 8 of 8 | $0.0041 | 98 s |
+| Claude Opus 5.5 | 7 of 8 | $0.1665 | 49 s |
+
+Every Darkbloom patch changed only source files, 12 to 232 lines, and none touched a test. Claude's one miss hit the run's 30-cent cap. With qwen4 passing all eight, the tool never needed to hand off, so starting on Darkbloom cost about 2.5% of Claude alone.
+
+The first configuration, nemotron-3.5-super, passed 3 of 8: it spends most of its output on hidden reasoning, and the tool cut requests off at 120 seconds while long answers were still being written. Both are fixed: request time now scales with the requested output, and the default model is qwen4.
+
+One run per task, eight tasks from one Python repository, on one day. Tests passing is the judge, not a review of the patch. Results are in `results/experiment-3/`.
 
 ## Experiment 1: Darkbloom's models can run an agent loop
 
