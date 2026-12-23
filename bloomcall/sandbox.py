@@ -125,8 +125,25 @@ def _git_locations(root: Path):
     return _real(str(checkout)), _real(str(common))
 
 
+_cached = []  # type: list
+
+
 def _developer_dir() -> Optional[str]:
-    """The selected developer directory, asked once outside the sandbox. None when there is none."""
+    """The selected developer directory, asked once per process (RULINGS 69).
+
+    The answer is reused while subprocess.run is the same function, so a test that replaces it
+    gets a fresh lookup.
+    """
+    run = subprocess.run
+    if _cached and _cached[0][0] is run:
+        return _cached[0][1]
+    value = _xcode_select()
+    _cached[:] = [(run, value)]
+    return value
+
+
+def _xcode_select() -> Optional[str]:
+    """Ask xcode-select outside the sandbox. None when there is none."""
     try:
         done = subprocess.run(["/usr/bin/xcode-select", "-p"], stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, timeout=5)
@@ -149,6 +166,12 @@ def developer_bin() -> Optional[str]:
         return None
     candidate = os.path.join(path, "usr", "bin")
     return candidate if os.path.isdir(candidate) else None
+
+
+def state_bin_dir() -> str:
+    """$HOME/.local/state/bloomcall/bin: the tool's own git directory (RULINGS 68)."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return os.path.join(home, ".local", "state", "bloomcall", "bin")
 
 
 def _tool_dirs(home: str) -> List[str]:
@@ -181,6 +204,7 @@ def _tool_dirs(home: str) -> List[str]:
             add(os.path.dirname(os.path.dirname(target)))
     add(os.path.join(home, ".local", "share", "uv"))
     add(developer_bin())
+    add(state_bin_dir())  # read-only: it is outside every allowed write path
     return dirs
 
 
@@ -228,4 +252,4 @@ def sandbox_argv(arm: str, workspace: Workspace, argv: Sequence[str],
     return out + [str(a) for a in argv]
 
 
-__all__ = ["sandbox_argv", "SANDBOX_EXEC"]
+__all__ = ["sandbox_argv", "SANDBOX_EXEC", "state_bin_dir"]

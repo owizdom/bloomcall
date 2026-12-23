@@ -10,6 +10,7 @@ import math
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -20,7 +21,7 @@ from urllib.parse import urlsplit
 from .contracts import (AgentResult, BloomError, Credentials, Request, TestResult,
                         Workspace)
 from .limits import claude_allowance
-from .sandbox import developer_bin, sandbox_argv
+from .sandbox import developer_bin, sandbox_argv, state_bin_dir
 
 MODEL = "claude-opus-5-5"
 GRACE_SECONDS = 2.0
@@ -45,12 +46,32 @@ def build_prompt(task: str, test: str) -> str:
 # ------------------------------------------------------------------ environments
 
 
+def _checked_dir(path: str, create: bool) -> None:
+    """lstat the directory: real, owned by this user, not group- or world-writable."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if not create:
+            raise BloomError("workspace_failed") from None
+        try:
+            os.mkdir(path, 0o700)
+            st = os.lstat(path)
+        except OSError:
+            raise BloomError("workspace_failed") from None
+    except OSError:
+        raise BloomError("workspace_failed") from None
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+            or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        raise BloomError("workspace_failed")
+
+
 def _real_git_dir(workspace: Workspace) -> Optional[str]:
-    """A directory in the attempt's tmp holding one symlink, git, to the developer tools' real git.
+    """$HOME/.local/state/bloomcall/bin holding exactly one symlink, git, to the developer
+    tools' real git, built here outside the sandbox (RULINGS 64, 68).
 
     /usr/bin/git is an xcrun launcher that cannot write its cache inside the sandbox and re-runs
-    xcodebuild on every call. Only git is redirected, so the user's python3 and the rest of
-    their PATH are untouched (RULINGS 64).
+    xcodebuild on every call. Only git is redirected. Nothing is followed while checking or
+    cleaning: lstat, unlink and exclusive creation only.
     """
     devbin = developer_bin()
     if not devbin:
@@ -58,15 +79,40 @@ def _real_git_dir(workspace: Workspace) -> Optional[str]:
     real = os.path.join(devbin, "git")
     if not os.path.isfile(real):
         return None
-    target = os.path.join(str(workspace.tmp), ".bloomcall-bin")
+    target = state_bin_dir()
+    state = os.path.dirname(target)
+    if not os.path.isabs(target):
+        raise BloomError("workspace_failed")
+    # Parents above the state root are created when missing and not otherwise judged.
+    parent = os.path.dirname(state)
+    for path in (os.path.dirname(parent), parent):
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            raise BloomError("workspace_failed") from None
+    _checked_dir(state, True)
+    _checked_dir(target, True)
     try:
-        os.makedirs(target, exist_ok=True)
+        names = os.listdir(target)
+        for name in names:
+            path = os.path.join(target, name)
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode):
+                raise BloomError("workspace_failed")
+        for name in names:
+            path = os.path.join(target, name)
+            if name == "git" and os.path.islink(path) and os.readlink(path) == real:
+                continue
+            os.unlink(path)
         link = os.path.join(target, "git")
-        if os.path.islink(link) or os.path.exists(link):
-            os.remove(link)
-        os.symlink(real, link)
+        if not os.path.lexists(link):
+            os.symlink(real, link)
+    except BloomError:
+        raise
     except OSError:
-        return None
+        raise BloomError("workspace_failed") from None
     return target
 
 

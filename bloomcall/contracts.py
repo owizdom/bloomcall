@@ -26,6 +26,8 @@ ERRORS = {
         2,
         "a supplied API key was found in the task, command, or candidate change.",
     ),
+    "invalid_jobs": (2, "the jobs file is invalid."),
+    "batch_apply": (2, "--apply is not supported in batch mode."),
     "unsupported_platform": (2, "this version requires a qualified macOS environment."),
     "git_missing": (2, "Git is required but was not found."),
     "claude_missing": (2, "Claude Code is required but was not found."),

@@ -331,6 +331,8 @@ def main(
         if argv == ["--version"]:
             stdout.write("bloomcall " + VERSION + "\n")
             return 0
+        if argv and argv[0] == "batch":
+            return _batch(argv[1:], cwd, env, stdout, stderr, services)
         request = parse_args(argv)
         creds = _credentials(env)
         _check_secrets(request, creds)
@@ -349,11 +351,110 @@ def main(
         return _report(outcome, stdout, stderr)
     except BloomError as exc:
         exit_code, line = _error_line(exc.code)
+        detail = getattr(exc, "detail", None)
+        if detail:
+            line = "bloomcall: " + detail + "\n"
         stderr.write(line)
         return exit_code
     except Exception:
         stderr.write(_error_line("internal_error")[1])
         return 3
+
+
+_BATCH_OPTIONS = {"--budget": "budget", "--per-job-budget": "per", "--out": "out"}
+
+
+def _parse_batch(argv: Sequence[str]) -> Tuple[str, Dict[str, str]]:
+    values = {}  # type: Dict[str, str]
+    positionals = []  # type: List[str]
+    apply_seen = False
+    i, n = 0, len(argv)
+    while i < n:
+        tok = argv[i]
+        i += 1
+        if tok == "--":
+            positionals.extend(argv[i:])
+            break
+        if tok.startswith("-") and tok != "-":
+            name, eq, inline = tok.partition("=")
+            if name == "--apply":
+                apply_seen = True
+            elif name in _BATCH_OPTIONS:
+                key = _BATCH_OPTIONS[name]
+                if key in values:
+                    raise _fail("invalid_arguments")
+                if eq:
+                    values[key] = inline
+                elif i >= n or argv[i].startswith("--"):
+                    raise _fail("invalid_arguments")
+                else:
+                    values[key] = argv[i]
+                    i += 1
+            else:
+                raise _fail("invalid_arguments")
+        else:
+            positionals.append(tok)
+    if apply_seen:
+        raise _fail("batch_apply")
+    if len(positionals) != 1:
+        raise _fail("invalid_arguments")
+    return positionals[0], values
+
+
+def _batch(argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: TextIO,
+           stderr: TextIO, services: Optional[Services]) -> int:
+    import importlib
+
+    jobs_arg, values = _parse_batch(argv)
+    total = _budget_microusd(values.get("budget", "10.00"))
+    per_job = _budget_microusd(values.get("per", "3.00"))
+    cwd = Path(cwd)
+    jobs_path = Path(jobs_arg)
+    if not jobs_path.is_absolute():
+        jobs_path = cwd / jobs_path
+    batch = importlib.import_module("bloomcall.batch")
+    jobs = batch.load_jobs(jobs_path, cwd)
+    creds = _credentials(env)
+    if "out" in values:
+        out_dir = Path(values["out"])
+        if not out_dir.is_absolute():
+            out_dir = cwd / out_dir
+    else:
+        out_dir = cwd / ("bloomcall-batch-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    keys = [k for k in (creds.darkbloom, creds.anthropic) if k]
+    texts = [str(out_dir), values.get("out", "")]
+    for job in jobs:
+        texts.append(job["id"])
+    if any(k in t for k in keys for t in texts):
+        raise _fail("secret_detected")
+    if services is None:
+        services = production_services(env)
+    mode = "cascade"
+    if creds.anthropic is None:
+        mode = "darkbloom_only"
+        stderr.write(NOTICE_NO_ANTHROPIC)
+    svc = services
+
+    def run_job(job: Mapping[str, Any], budget_microusd: int) -> Dict[str, Any]:
+        global _notice_stream
+        task, test = job["task"], job["test"]
+        if not _text_ok(task, 32768):
+            raise _fail("invalid_task")
+        if not _text_ok(test, 8192):
+            raise _fail("invalid_test")
+        request = Request(task, test, False, Limits(60, 1800, budget_microusd), mode)
+        _check_secrets(request, creds)
+        repo = svc.inspect_repository(Path(job["repo"]))
+        home = env.get("HOME") or os.path.expanduser("~")
+        state_root = Path(home) / ".local" / "state" / "bloomcall" / "runs"
+        run_dir = svc.create_run(state_root, svc.new_run_id())
+        _notice_stream = stderr
+        outcome = execute(request, repo, creds, run_dir, svc)
+        if outcome.record is None:
+            raise BloomError(outcome.error or "internal_error")
+        return dict(outcome.record, run_dir=str(run_dir))
+
+    return batch.run_batch(jobs, out_dir, total, per_job, run_job, stdout=stdout, stderr=stderr)
 
 
 def _report(outcome: Outcome, stdout: TextIO, stderr: TextIO) -> int:
