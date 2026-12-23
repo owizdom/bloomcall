@@ -39,7 +39,13 @@ What it will not do:
 
 About `--budget`: the tool never starts a request or a session whose worst-case cost does not fit under the budget. It cannot stop a provider from billing more than the limit it was given. If that happens the run stops at once and the record shows the real amount.
 
-Status: 972 offline tests cover the tool, and Experiment 3 ran it against the live services. The default Darkbloom model is qwen4-35b-a3b. It needs macOS and Claude Code on your PATH. Use it on code you can afford to have an agent modify.
+### Batch mode
+
+`bloomcall batch JOBS [--budget USD] [--per-job-budget USD] [--out DIR]` runs many jobs in order under one total budget (default 10.00, with 3.00 per job). JOBS is a JSON-lines file; each line has `task`, `test`, and optionally `repo` and `id`. Each job runs exactly as a single run would.
+
+The output folder holds one directory per job with its `run.json` and `change.patch`, a `results.jsonl` row per finished job, and a `report.md` with per-job results and totals. Rerun the same command with the same `--out` and it resumes: finished jobs are not run again, and their cost counts against the total. A job that does not fit in the remaining budget is skipped, and the exit code is 4.
+
+Status: 1,046 offline tests cover the tool, and Experiment 3 ran it against the live services. The default Darkbloom model is qwen4-35b-a3b. It needs macOS and Claude Code on your PATH. Use it on code you can afford to have an agent modify.
 
 ## Experiment 3: on fresh code, qwen4 on Darkbloom matched Claude at 2.5% of the cost
 
