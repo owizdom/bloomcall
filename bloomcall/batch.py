@@ -1,12 +1,16 @@
 """Batch mode (spec 0010): many jobs under one total budget, one folder of results."""
 import json
 import os
+import re
 import signal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, TextIO
 
 from bloomcall.contracts import BloomError
 
+_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_RESERVED = ("report.md", "results.jsonl")
+_FINISHED = ("passed", "unresolved", "refused", "infra")
 RESULTS_NAME = "results.jsonl"
 REPORT_NAME = "report.md"
 _REFUSED = ("dirty_repository", "not_repository", "unsupported_repository")
@@ -56,12 +60,13 @@ def load_jobs(path: Any, default_repo: Any) -> List[Dict[str, Any]]:
         else:
             raise JobsError("jobs file, %s: repo must be a path." % where)
         job_id = data.get("id", "job-%d" % number)
-        if (not isinstance(job_id, str) or job_id in ("", ".", "..")
-                or "/" in job_id or "\x00" in job_id):
-            raise JobsError("jobs file, %s: id is not usable as a directory name." % where)
-        if job_id in seen:
+        if (not isinstance(job_id, str) or _ID.fullmatch(job_id) is None
+                or job_id.casefold() in _RESERVED):
+            raise JobsError("jobs file, %s: id must be 1 to 64 letters, digits, - or _, "
+                            "and not report.md or results.jsonl." % where)
+        if job_id.casefold() in seen:
             raise JobsError("jobs file, %s: duplicate id." % where)
-        seen.add(job_id)
+        seen.add(job_id.casefold())
         jobs.append({"id": job_id, "task": data["task"], "test": data["test"],
                      "repo": str(repo_path)})
     if not jobs:
@@ -148,7 +153,7 @@ def _write_report(out_dir: Path, jobs: List[Dict[str, Any]], rows: List[Dict[str
     for job in jobs:
         job_id = job["id"]
         row = by_id.get(job_id)
-        if row is not None:
+        if row is not None and job_id not in skipped:
             lines.append("- %s: %s; Darkbloom %s; Claude %s; time %s" % (
                 job_id, row["status"], _usd(row["darkbloom_microusd"]),
                 _usd(row["claude_microusd"]), _secs(row["elapsed_ms"])))
@@ -170,7 +175,7 @@ def run_batch(jobs: List[Dict[str, Any]], out_dir: Any, total_budget_microusd: i
     results = out / RESULTS_NAME
     results.touch()
     rows = _load_rows(results)
-    done = {r["id"] for r in rows}
+    done = {r["id"] for r in rows if r.get("status") in _FINISHED}
     spent = sum(int(r.get("cost_microusd") or 0) for r in rows)
     skipped = []  # type: List[str]
     code = None  # type: Optional[int]
@@ -207,6 +212,11 @@ def run_batch(jobs: List[Dict[str, Any]], out_dir: Any, total_budget_microusd: i
             if record is not None:
                 if record.get("result") == "cancelled":
                     code = 130
+                    _write_job_dir(out, job_id, record)
+                    row = _row_for(job_id, record, "cancelled")
+                    _append_row(results, row)
+                    rows.append(row)
+                    spent += row["cost_microusd"]
                     break
                 status = _classify(record)
                 error = record.get("error") or (

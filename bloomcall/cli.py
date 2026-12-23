@@ -421,6 +421,12 @@ def _batch(argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: TextI
             out_dir = cwd / out_dir
     else:
         out_dir = cwd / ("bloomcall-batch-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    keys = [k for k in (creds.darkbloom, creds.anthropic) if k]
+    texts = [str(out_dir), values.get("out", "")]
+    for job in jobs:
+        texts.append(job["id"])
+    if any(k in t for k in keys for t in texts):
+        raise _fail("secret_detected")
     if services is None:
         services = production_services(env)
     mode = "cascade"
