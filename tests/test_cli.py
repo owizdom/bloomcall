@@ -310,14 +310,14 @@ def test_blank_command_equals_form_rejected(h):
 # ------------------------------------------------- parse_args: numbers (AT5)
 
 
-@pytest.mark.parametrize("value,expected", [("1", 1), ("60", 60), ("5", 5)])
+@pytest.mark.parametrize("value,expected", [("1", 1), ("60", 60), ("5", 5), ("61", 61), ("120", 120), ("200", 200)])
 def test_valid_turns(h, value, expected):
     assert parse(h, ["--test", "c", "--max-turns", value, "t"]).limits.turns == expected
 
 
 @pytest.mark.parametrize(
     "value",
-    ["0", "61", "1.5", "-1", "+1", "", " 1", "1e1", "0x10", "\uff11", "abc",
+    ["0", "201", "1.5", "-1", "+1", "", " 1", "1e1", "0x10", "\uff11", "abc",
      "99999999999999999999"],
 )
 def test_invalid_turns(h, value):
@@ -444,7 +444,7 @@ def test_argument_defect_order_is_first_defect(h):
         (["--test", " ", "t"], "invalid_test"),
         (["--test", "a" * 8193, "t"], "invalid_test"),
         (["--test", "c", "--max-turns", "0", "t"], "invalid_turns"),
-        (["--test", "c", "--max-turns", "61", "t"], "invalid_turns"),
+        (["--test", "c", "--max-turns", "201", "t"], "invalid_turns"),
         (["--test", "c", "--max-turns", "1.5", "t"], "invalid_turns"),
         (["--test", "c", "--timeout", "0", "t"], "invalid_timeout"),
         (["--test", "c", "--timeout", "1801", "t"], "invalid_timeout"),

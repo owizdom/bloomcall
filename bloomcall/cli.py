@@ -29,7 +29,7 @@ Try Darkbloom first. Hand off to Claude on an agent error, no source change, or 
 Options:
   --test COMMAND     Test command to run in each attempt's workspace.
   --apply            Apply the winning patch to the current checkout.
-  --max-turns N      Agent turns per attempt (1-60; default: 60).
+  --max-turns N      Agent turns per attempt (1-200; default: 60).
   --timeout SECONDS  Wall time per attempt (1-1800; default: 1800).
   --budget USD       Total spending limit (0.000001-100; default: 3.00).
   --help             Show this help.
@@ -131,7 +131,7 @@ def parse_args(argv: Sequence[str]) -> Request:
     test = values["test"]
     if not _text_ok(test, 8192):
         raise _fail("invalid_test")
-    turns = _int_option(values.get("turns", "60"), 1, 60, "invalid_turns")
+    turns = _int_option(values.get("turns", "60"), 1, 200, "invalid_turns")
     seconds = _int_option(values.get("timeout", "1800"), 1, 1800, "invalid_timeout")
     budget = _budget_microusd(values.get("budget", "3.00"))
     return Request(task=task, test=test, apply=apply_flag,
