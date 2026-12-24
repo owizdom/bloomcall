@@ -12,7 +12,9 @@ Assumed vocabulary (flagged in the track report, not stated in the spec):
   claude_allowance(R)  returns (cli_budget_microusd, max_session_charge_microusd)
   Darkbloom cost       reaches the run through the SpendGuard handed to run_agent
                        (spend.reserve("d", n) then spend.settle(n_id, charge))
-  Claude cost          AgentResult.reported_microusd (None = untrusted)
+  Claude cost          reaches the run through the SpendGuard like Darkbloom's, because the Claude
+                       relay reserves and settles each request (spec 0012); the cascade reads
+                       the relay handle's `calls` rows. AgentResult.reported_microusd is ignored.
 """
 import copy
 import hashlib
@@ -73,7 +75,7 @@ CALL = [
 ]
 CALL_STATUS = {
     "active", "ok", "http_error", "network_error", "timeout", "invalid_response",
-    "tool_leak", "cancelled", "session",
+    "tool_leak", "cancelled", "error",
 }
 
 
@@ -118,6 +120,20 @@ class Handle:
         self.world.events.append("bridge_stop")
 
 
+class RelayHandle:
+    """The Claude relay's handle: its rows are scripted by the c script's "calls" key."""
+    url = "http://127.0.0.1:2"
+    client_key = "local-relay-credential"
+
+    def __init__(self, world, calls):
+        self.world = world
+        self.stopped = 0
+        self.calls = list(calls)
+
+    def stop(self):
+        self.stopped += 1
+
+
 class World:
     def __init__(self, tmp_path, mode="cascade", apply=False, anthropic=True, budget=BUDGET,
                  seconds=1800, turns=60, d=None, c=None, allowance=(1000000, 1000100),
@@ -140,8 +156,8 @@ class World:
         self.script = {
             "d": {"agent": agent(), "candidate": cand(D_PATCH), "test": result_test(), "charge": 140,
                   "reserve": 1000},
-            "c": {"agent": agent(reported=2000), "candidate": cand(C_PATCH), "test": result_test(),
-                  "charge": None, "reserve": None},
+            "c": {"agent": agent(), "candidate": cand(C_PATCH), "test": result_test(),
+                  "charge": 2000, "reserve": 2000},
         }
         self.script["d"].update(d or {})
         self.script["c"].update(c or {})
@@ -168,6 +184,8 @@ class World:
         self.bridge_calls = []
         self.removed = []
         self.handles = []
+        self.relay_handles = []
+        self.relay_calls = []
         self.record_at_agent = {}
         self.files_at_agent = {}
         self.outcome = None
@@ -261,6 +279,12 @@ class World:
             self.handles.append(handle)
             return handle
 
+        def start_relay(key, spend, deadline, clock):
+            self.relay_calls.append(dict(key=key, spend=spend, deadline=deadline, clock=clock))
+            handle = RelayHandle(self, self.script["c"].get("calls", []))
+            self.relay_handles.append(handle)
+            return handle
+
         def run_agent(arm, request, workspace, credentials, bridge, spend, deadline, clock):
             self.events.append("run_agent:" + arm)
             self.agent_calls.append(dict(arm=arm, request=request, workspace=workspace,
@@ -273,6 +297,13 @@ class World:
             if arm == "d" and script["charge"] is not False and not isinstance(value, BaseException):
                 reservation = spend.reserve("d", script["reserve"])
                 spend.settle(reservation, script["charge"])
+            if arm == "c" and script["charge"] is not False and not isinstance(value, BaseException):
+                # What the relay does for one request: reserve, then settle on the usage it read.
+                reservation = spend.reserve("c", script["reserve"])
+                try:
+                    spend.settle(reservation, script["charge"])
+                except k.BloomError:
+                    pass  # the relay latches accounting_error; the agent result says so
             result = self._resolve(value, workspace)
             self.advance_ms(result.elapsed_ms)
             return result
@@ -309,7 +340,8 @@ class World:
                 raise self.store_patch_error
             self.patches.append(patch)
 
-        return k.Services(
+        return k.RelayServices(
+            start_relay=start_relay,
             inspect_repository=inspect_repository, create_workspace=create_workspace,
             capture_candidate=capture_candidate, apply_candidate=apply_candidate,
             remove_workspace=remove_workspace, fetch_price=fetch_price, start_bridge=start_bridge,
@@ -377,7 +409,8 @@ def _check_attempt(name, a, final):
         if final:
             _check_ts(a["finished_at"])
     for row in a["calls"]:
-        assert sorted(row) == sorted(CALL), sorted(row)
+        # Claude's rows are the relay's and carry kind "relay" (spec 0012).
+        assert sorted(row) == sorted(CALL + (["kind"] if name == "claude" else [])), sorted(row)
         assert row["status"] in CALL_STATUS
         assert row["started_at"] is None or TS.match(row["started_at"])
     if a["status"] == "accepted":

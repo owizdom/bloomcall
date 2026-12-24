@@ -46,7 +46,7 @@ _REASONS = {
 _AGENT_RED = ("agent_error", "turn_limit", "wall_limit", "tool_leak")
 _TEST_STATUS = {"passed": "accepted", "failed": "tests_failed", "timeout": "test_timeout"}
 _CALL_FIELDS = (
-    "reservation", "request", "try", "started_at", "elapsed_ms", "status", "http_status",
+    "kind", "reservation", "request", "try", "started_at", "elapsed_ms", "status", "http_status",
     "prompt_bytes", "max_tokens", "input_tokens", "output_tokens", "reserved_microusd",
     "known_microusd", "unknown_microusd",
 )
@@ -95,20 +95,13 @@ class _Run(object):
         self.closed = set()  # type: Set[str]
         self.ws = {}  # type: Dict[str, Any]
         self.removed = set()  # type: Set[str]
-        self.handle = None  # type: Any
+        self.handle = None  # type: Any  # the Darkbloom bridge
+        self.relay = None  # type: Any  # the Claude relay (spec 0012)
         self.handles = []  # type: List[Any]
         self.stopped = set()  # type: Set[int]
         self.candidates = {}  # type: Dict[str, Candidate]
         self.price = None  # type: Any
-        # Claude's session, accounted here because its cost is reported once, after the fact.
-        self.c_res = None  # type: Optional[int]
-        self.c_reservation_id = 0
-        self.c_reserved = 0
         self.c_allowance = 0
-        self.c_known = 0
-        self.c_unknown = 0
-        self.c_launched = False
-        self.c_agent_ms = 0
         # outcome
         self.result = "running"
         self.error = None  # type: Optional[str]
@@ -163,20 +156,31 @@ class _Run(object):
 
     # ------------------------------------------------------------------- money
 
-    def _money_public(self) -> Dict[str, Tuple[int, int, int]]:
-        known, unknown = self.spend.totals(None)
-        held = self.request.limits.budget_microusd - self.spend.available()
-        active = max(0, held - known - unknown)
-        c_active = self.c_reserved if self.c_res is not None else 0
-        d_known, d_unknown = self.spend.totals("d")
-        d_known = max(d_known, self._observed_known())
-        return {"darkbloom": (d_known, d_unknown, max(0, active - c_active)),
-                "claude": (self.c_known, self.c_unknown, c_active)}
-
-    def _observed_known(self) -> int:
-        """Darkbloom's known charges as the bridge saw them, an over-charge included."""
+    def _active_by_arm(self) -> Dict[str, int]:
+        """Reservations in flight, by arm, read from the guard."""
+        out = {"d": 0, "c": 0}  # type: Dict[str, int]
         try:
-            return sum(int(r.get("known_microusd") or 0) for r in self._rows())
+            with self.spend._lock:
+                entries = list(self.spend._active.values())
+        except Exception:
+            return out
+        for arm, amount in entries:
+            out[arm] = out.get(arm, 0) + amount
+        return out
+
+    def _money_public(self) -> Dict[str, Tuple[int, int, int]]:
+        active = self._active_by_arm()
+        d_known, d_unknown = self.spend.totals("d")
+        d_known = max(d_known, self._observed_known("d"))
+        c_known, c_unknown = self.spend.totals("c")
+        c_known = max(c_known, self._observed_known("c"))
+        return {"darkbloom": (d_known, d_unknown, active["d"]),
+                "claude": (c_known, c_unknown, active["c"])}
+
+    def _observed_known(self, arm: str) -> int:
+        """Known charges as the bridge or relay saw them, an over-charge included."""
+        try:
+            return sum(int(r.get("known_microusd") or 0) for r in self._rows(arm))
         except Exception:
             return 0
 
@@ -191,7 +195,8 @@ class _Run(object):
         return {
             "darkbloom": (known.get("d", 0), unknown.get("d", 0),
                           sum(a for arm, a in active if arm == "d")),
-            "claude": (self.c_known, self.c_unknown, sum(a for arm, a in active if arm == "c")),
+            "claude": (known.get("c", 0), unknown.get("c", 0),
+                       sum(a for arm, a in active if arm == "c")),
         }
 
     def _apply_money(self, money: Optional[Dict[str, Tuple[int, int, int]]]) -> None:
@@ -267,40 +272,17 @@ class _Run(object):
             except Exception:
                 pass
 
-    def _rows(self) -> List[Dict[str, Any]]:
-        raw = getattr(self.handle, "calls", None) if self.handle is not None else None
+    def _rows(self, arm: str = "d") -> List[Dict[str, Any]]:
+        handle = self.handle if arm == "d" else self.relay
+        raw = getattr(handle, "calls", None) if handle is not None else None
         rows = []  # type: List[Dict[str, Any]]
         try:
             for row in list(raw or []):
-                rows.append({key: row.get(key) for key in _CALL_FIELDS})
+                rows.append({key: row.get(key) for key in _CALL_FIELDS
+                             if arm == "c" or key != "kind"})
         except Exception:
             return []
         return rows
-
-    def _release_claude(self) -> None:
-        """Settle Claude's reservation: unknown if the session may have run, nothing if it never did."""
-        if self.c_res is None:
-            return
-        reservation, self.c_res = self.c_res, None
-        try:
-            if self.c_launched:
-                self.spend.settle(reservation, None)
-                self.c_unknown += self.c_reserved
-            else:
-                self.spend.settle(reservation, 0)
-        except Exception:
-            self.c_unknown += self.c_reserved
-
-    def _settle_claude(self, reported: Any) -> None:
-        reservation, self.c_res = self.c_res, None
-        if reservation is None:
-            return
-        if _is_int(reported) and reported >= 0:
-            self.c_known += reported  # the observed charge, even above the reservation
-            self.spend.settle(reservation, reported)  # raises accounting_error when above
-        else:
-            self.spend.settle(reservation, None)
-            self.c_unknown += self.c_reserved
 
     def _close(self, arm: str) -> None:
         """Finish an attempt in memory: stop the bridge, settle, stamp the end. Never stores."""
@@ -309,25 +291,12 @@ class _Run(object):
             return
         self.closed.add(arm)
         with self._critical():
-            if arm == "d":
-                self._stop_handle()
-                a["calls"] = self._rows()
-                counts = [r[k] for r in a["calls"] for k in ("input_tokens", "output_tokens")]
-                if any(_is_int(v) for v in counts):
-                    for field, key in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens")):
-                        a[field] = sum(r[key] for r in a["calls"] if _is_int(r[key]))
-            else:
-                self._release_claude()
-                if self.c_launched:
-                    reserved = self.c_reserved
-                    a["calls"] = [{
-                        "reservation": self.c_reservation_id,
-                        "request": 1, "try": 1, "started_at": a["started_at"],
-                        "elapsed_ms": self.c_agent_ms, "status": "session", "http_status": None,
-                        "prompt_bytes": None, "max_tokens": None, "input_tokens": None,
-                        "output_tokens": None, "reserved_microusd": reserved,
-                        "known_microusd": self.c_known, "unknown_microusd": self.c_unknown,
-                    }]
+            self._stop_handle()  # stops the bridge or relay, so every row is final
+            a["calls"] = self._rows(arm)
+            counts = [r[k] for r in a["calls"] for k in ("input_tokens", "output_tokens")]
+            if any(_is_int(v) for v in counts):
+                for field, key in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens")):
+                    a[field] = sum(r[key] for r in a["calls"] if _is_int(r[key]))
             a["finished_at"] = self._ts()
             a["elapsed_ms"] = self._ms(self.t0[arm])
             if self.current == arm:
@@ -416,18 +385,21 @@ class _Run(object):
                 self.handles.append(handle)
             self._check_cancel()
         else:
-            self.c_launched = True
             self.spend.claude_budget_microusd = self.c_allowance
+            start_relay = getattr(s, "start_relay", None)
+            if start_relay is not None:
+                with self._critical():
+                    handle = start_relay(self.creds.anthropic, self.spend, self.deadline["c"],
+                                         s.monotonic)
+                    self.relay = handle
+                    self.handles.append(handle)
+                self._check_cancel()
         result = s.run_agent(arm, request, ws, self.creds, handle, self.spend, self.deadline[arm],
                              s.monotonic)
         self._check_cancel()
         a["agent_exit"] = result.exit_code
         a["agent_turns"] = result.turns
         a["agent_elapsed_ms"] = result.elapsed_ms
-        if arm == "c":
-            self.c_agent_ms = result.elapsed_ms if _is_int(result.elapsed_ms) else 0
-            with self._critical():
-                self._settle_claude(result.reported_microusd)
         status = result.status
         if status == "cancelled":
             raise KeyboardInterrupt()
@@ -491,14 +463,7 @@ class _Run(object):
         c["status"] = "running"
         c["started_at"] = self._ts()
         self.rec["handoff_reason"] = reason
-        try:
-            reservation = self.spend.reserve("c", maximum)
-        except BaseException:
-            c["status"] = "not_started"
-            c["started_at"] = None
-            self.rec["handoff_reason"] = None
-            raise
-        self.c_res, self.c_reservation_id, self.c_reserved = reservation, reservation, maximum
+        # No session reservation: the relay reserves and settles each request (spec 0012).
         self.c_allowance = first
         self.t0["c"] = start
         self.deadline["c"] = start + self.request.limits.seconds
@@ -592,7 +557,6 @@ class _Run(object):
                     self._close(arm)
                 except Exception:
                     pass
-            self._release_claude()
             failed = False
             for arm in reversed(list(self.ws)):
                 if arm in self.removed:

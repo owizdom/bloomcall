@@ -139,7 +139,9 @@ def test_tests_and_agent_never_receive_a_key(tmp_path):
     for call in w.test_calls:
         text = repr((call["command"], call["workspace"], call["deadline"]))
         assert H.D_KEY not in text and H.C_KEY not in text
-    assert w.agent_calls[1]["bridge"] is None
+    # Claude's handle is its own relay, never the Darkbloom bridge (spec 0012).
+    assert w.agent_calls[1]["bridge"] is w.relay_handles[0]
+    assert w.agent_calls[1]["bridge"] is not w.agent_calls[0]["bridge"]
 
 
 # ------------------------------------------------------------------- handoffs
@@ -231,22 +233,37 @@ def test_unknown_darkbloom_charge_reduces_the_claude_allowance(tmp_path):
 
 
 def test_claude_without_a_trusted_cost_keeps_its_reservation_as_unknown(tmp_path):
-    w = H.World(tmp_path, d={"test": H.result_test("failed", 1, 1000)}, c={"agent": H.agent(reported=None)})
+    # Spec 0012: a relay request whose usage could not be read settles as unknown spend.
+    w = H.World(tmp_path, d={"test": H.result_test("failed", 1, 1000)}, c={"charge": None})
     w.execute()
     c = w.record()["claude"]
-    assert c["known_microusd"] == 0 and c["unknown_microusd"] > 0
+    assert c["known_microusd"] == 0 and c["unknown_microusd"] == 2000
 
 
-def test_claude_session_row_in_the_record(tmp_path):
+RELAY_ROW = {
+    "kind": "relay", "reservation": 2, "request": 1, "try": 1, "started_at": "2026-11-10T12:00:00.000Z",
+    "elapsed_ms": 900, "status": "ok", "http_status": 200, "prompt_bytes": 1200, "max_tokens": 1000,
+    "input_tokens": 500, "output_tokens": 40, "reserved_microusd": 2400, "known_microusd": 2000,
+    "unknown_microusd": 0,
+}
+
+
+def test_claude_relay_rows_in_the_record_and_no_session_row(tmp_path):
+    w = H.World(tmp_path, d={"test": H.result_test("failed", 1, 1000)}, c={"calls": [RELAY_ROW]})
+    w.execute()
+    c = w.record()["claude"]
+    assert c["calls"] == [RELAY_ROW]
+    assert not any(row["status"] == "session" for row in c["calls"])
+    assert c["model"] == H.MODEL_C and c["known_microusd"] == 2000 and c["unknown_microusd"] == 0
+    assert w.relay_calls[0]["key"] == H.C_KEY  # only the relay is given the real key
+
+
+def test_claude_is_reserved_per_request_not_per_session(tmp_path):
     w, _, _ = red_world(tmp_path, "tests_failed")
     w.execute()
-    c = w.record()["claude"]
-    assert len(c["calls"]) == 1
-    row = c["calls"][0]
-    assert row["status"] == "session" and row["request"] == 1 and row["try"] == 1
-    assert row["http_status"] is None and row["prompt_bytes"] is None and row["max_tokens"] is None
-    assert row["known_microusd"] == 2000 and row["unknown_microusd"] == 0
-    assert c["model"] == H.MODEL_C and c["known_microusd"] == 2000
+    assert w.allowance_calls == [H.BUDGET - 140]
+    guard = w.agent_calls[1]["spend"]
+    assert guard.totals("c") == (2000, 0)  # the one request the scripted relay settled
 
 
 # ---------------------------------------------------- Claude's fresh attempt
@@ -293,7 +310,8 @@ def test_claude_attempt_receives_nothing_from_the_darkbloom_attempt(tmp_path):
     assert c_call["request"].task == d_call["request"].task == H.TASK
     assert c_call["request"].test == d_call["request"].test == H.TEST_CMD
     assert c_call["request"].limits == d_call["request"].limits
-    assert c_call["bridge"] is None and d_call["bridge"] is not None
+    assert c_call["bridge"] is w.relay_handles[0] and d_call["bridge"] is not None
+    assert c_call["bridge"] is not d_call["bridge"]
     assert c_call["credentials"] == w.credentials
     c_side = repr([c_call["request"], c_call["workspace"], c_call["credentials"], c_call["bridge"]])
     c_side += repr([t for t in w.test_calls if t["arm"] == "c"])
@@ -471,8 +489,12 @@ def test_infrastructure_error_during_claude_stops_with_exit_3(tmp_path):
     assert w.arms_run() == ["d", "c"]
 
 
-def test_claude_cost_above_its_reservation_is_an_accounting_error(tmp_path):
-    w = H.World(tmp_path, d={"test": H.result_test("failed", 1, 1000)}, allowance=(500, 600))
+def test_claude_charge_above_its_reservation_is_an_accounting_error(tmp_path):
+    # The relay reserved 500 for one request and settled 2,000: it latches and the runner says so.
+    row = dict(RELAY_ROW, reserved_microusd=500, known_microusd=2000)
+    w = H.World(tmp_path, d={"test": H.result_test("failed", 1, 1000)},
+                c={"agent": H.agent("accounting_error", 0, None, 1000), "reserve": 500,
+                   "charge": 2000, "calls": [row]})
     w.execute()
     rec = w.record()
     assert w.outcome.exit_code == 3 and w.outcome.error == "accounting_error"
@@ -480,6 +502,7 @@ def test_claude_cost_above_its_reservation_is_an_accounting_error(tmp_path):
     assert rec["claude"]["known_microusd"] == 2000
     assert rec["winner"] is None and w.patches == []
     assert w.all_workspaces_removed()
+    assert all(h.stopped == 1 for h in w.relay_handles)
 
 
 def test_unexpected_exception_is_internal_error_without_its_text(tmp_path):

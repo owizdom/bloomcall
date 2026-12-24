@@ -6,7 +6,7 @@ the attempt; the original checkout, the shared Git administration directory, the
 and the run record are denied; the network depends on the arm:
 
   d     loopback to the attempt's own bridge only
-  c     outbound TCP 443 and DNS only (Claude Code talking to Anthropic)
+  c     loopback to the attempt's own Claude relay only (spec 0012); no direct Anthropic access
   test  none
 """
 import os
@@ -76,10 +76,6 @@ _NET_LOOPBACK = """(allow network* (remote ip "localhost:%s"))
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 """ + _NET_NONE
-
-_NET_DIRECT = """(allow network-outbound (remote tcp "*:443"))
-(allow network-outbound (remote udp "*:53"))
-"""
 
 _TAIL = """(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd"))
 
@@ -212,7 +208,7 @@ def sandbox_argv(arm: str, workspace: Workspace, argv: Sequence[str],
                  bridge_port: Optional[int] = None) -> List[str]:
     """Wrap argv for the d agent, the c agent or the user's tests.
 
-    bridge_port, when given, narrows the d arm's loopback access to that one port.
+    bridge_port, when given, narrows the d and c arms' loopback access to that one port.
     """
     if arm not in ARMS:
         raise BloomError("sandbox_failed")
@@ -238,11 +234,9 @@ def sandbox_argv(arm: str, workspace: Workspace, argv: Sequence[str],
         params["TOOL_%d" % i] = path
         profile += _TOOLS % i
     profile += _PROTECT
-    if arm == "d":
+    if arm in ("d", "c"):
         port = str(int(bridge_port)) if bridge_port else "*"
         profile += _NET_LOOPBACK % port
-    elif arm == "c":
-        profile += _NET_DIRECT
     else:
         profile += _NET_NONE
     profile += _TAIL

@@ -180,8 +180,20 @@ class Services:
     new_run_id: Callable[[], str]
 
 
+@dataclass(frozen=True)
+class RelayServices(Services):
+    """Production services: the sixteen above plus the Claude relay starter (spec 0012).
+
+    start_relay(key, spend, deadline, clock) returns a relay handle. The cascade reads it with
+    getattr, so the plain Services that tests build still work; a Claude attempt that finds no
+    relay is refused by the runner.
+    """
+
+    start_relay: Optional[Callable[..., Any]] = None
+
+
 __all__ = [
     "VERSION", "ERRORS", "BloomError", "Limits", "Request", "Credentials",
     "Repository", "Workspace", "Price", "AgentResult", "TestResult",
-    "Candidate", "Outcome", "Services",
+    "Candidate", "Outcome", "Services", "RelayServices",
 ]

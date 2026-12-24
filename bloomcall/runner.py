@@ -138,13 +138,15 @@ def _agent_env(arm: str, workspace: Workspace, credentials: Credentials, bridge:
     env["DISABLE_AUTOUPDATER"] = "1"
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
-    if arm == "d":
-        env["ANTHROPIC_BASE_URL"] = bridge.url
-        env["ANTHROPIC_API_KEY"] = bridge.client_key
-    else:
-        if not credentials.anthropic:
-            raise BloomError("agent_launch_failed")
-        env["ANTHROPIC_API_KEY"] = credentials.anthropic
+    # Both arms talk to a loopback server: arm d to the Darkbloom bridge, arm c to the Claude
+    # relay (spec 0012). The real Anthropic key never reaches the agent.
+    if bridge is None:
+        raise BloomError("agent_launch_failed")
+    env["ANTHROPIC_BASE_URL"] = bridge.url
+    env["ANTHROPIC_API_KEY"] = bridge.client_key
+    if arm == "c":  # the only small model the relay allows (RULINGS 80)
+        env["ANTHROPIC_SMALL_FAST_MODEL"] = "claude-haiku-5-5"
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = "claude-haiku-5-5"
     return env
 
 
@@ -346,7 +348,7 @@ def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Cre
               clock: Callable[[], float]) -> AgentResult:
     if arm not in ("d", "c"):
         raise BloomError("agent_launch_failed")
-    if arm == "d" and bridge is None:
+    if bridge is None:
         raise BloomError("agent_launch_failed")
     start = clock()
     if deadline - start <= 0:
@@ -360,16 +362,14 @@ def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Cre
             "--allowedTools", "Bash", "Edit", "Write", "Read", "Glob", "Grep", "MultiEdit", "TodoWrite",
             "--model", MODEL,
             "--disallowedTools", "WebSearch", "WebFetch"]
-    port = None
     if arm == "c":
         argv += ["--max-budget-usd", _micro_string(_claude_budget(spend))]
-    else:
-        port = urlsplit(bridge.url).port
+    port = urlsplit(bridge.url).port
     command = sandbox_argv(arm, workspace, argv, bridge_port=port)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc, expired = _run_child(command, str(workspace.root), env, out, err,
                                    "agent_launch_failed", deadline, clock,
-                                   _latch_halt(bridge, clock) if arm == "d" else None)
+                                   _latch_halt(bridge, clock))
         elapsed = _elapsed_ms(start, clock)
         code = proc.returncode
         if _sandbox_refused(code, err):

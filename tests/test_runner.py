@@ -77,6 +77,15 @@ def bridge_handle():
     return types.SimpleNamespace(url=BRIDGE_URL, client_key=BRIDGE_TOKEN, stop=lambda: None)
 
 
+RELAY_URL = "http://127.0.0.1:45901"
+RELAY_TOKEN = "relay-client-token-for-arm-c"
+
+
+def relay_handle():
+    """The Claude relay's handle (spec 0012): the c arm talks to it, never to Anthropic."""
+    return types.SimpleNamespace(url=RELAY_URL, client_key=RELAY_TOKEN, stop=lambda: None)
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -164,7 +173,7 @@ def record_of(ws):
 def run_agent(arm, ws, request=None, bridge="auto", seconds=120.0, clock=time.monotonic, spend=None):
     request = request or make_request()
     if bridge == "auto":
-        bridge = bridge_handle() if arm == "d" else None
+        bridge = bridge_handle() if arm == "d" else relay_handle()
     deadline = clock() + seconds
     return bc("runner").run_agent(arm, request, ws, credentials(), bridge, spend or StubSpend(), deadline, clock)
 
@@ -266,6 +275,8 @@ def test_claude_agent_environment_has_no_bridge_and_no_darkbloom_key(repo, run_d
     _r, ws = new_ws(repo, run_dir, "c")
     run_agent("c", ws)
     env = record_of(ws)["env"]
+    assert env["ANTHROPIC_BASE_URL"] == RELAY_URL and env["ANTHROPIC_API_KEY"] == RELAY_TOKEN
+    assert not any(C_KEY in v for v in env.values())  # the real key stays in the relay
     assert env.get("ANTHROPIC_BASE_URL") != BRIDGE_URL
     assert "evil.invalid" not in env.get("ANTHROPIC_BASE_URL", "")
     assert not any(BRIDGE_URL in v or BRIDGE_TOKEN in v for v in env.values())

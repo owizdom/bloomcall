@@ -386,7 +386,8 @@ def test_red_darkbloom_hands_off_and_claude_fixes(make_world):
     # Independently: the cascade allows the whole remaining budget after Darkbloom's known spend.
     spent = rec["darkbloom"]["known_microusd"] + rec["darkbloom"]["unknown_microusd"]
     assert claude_flag == micro_string(rec["limits"]["budget_microusd"] - spent)
-    assert rec["claude"]["known_microusd"] == 4000
+    # The agent's own reported cost is not what is charged: only relay rows are, and it sent none.
+    assert rec["claude"]["known_microusd"] == 0 and rec["claude"]["calls"] == []
     w.assert_checkout_untouched()
 
 
@@ -471,9 +472,10 @@ def test_keys_appear_nowhere(make_world):
     d_env = w.control.by_arm("d")[0]["env"]
     c_env = w.control.by_arm("c")[0]["env"]
     assert all(D_KEY not in v and C_KEY not in v for v in d_env.values())
-    assert c_env["ANTHROPIC_API_KEY"] == C_KEY
-    assert all(D_KEY not in v for v in c_env.values())
-    assert "ANTHROPIC_BASE_URL" not in c_env
+    # Claude gets a local relay and its client key; the real Anthropic key stays in the relay.
+    assert all(D_KEY not in v and C_KEY not in v for v in c_env.values())
+    assert c_env["ANTHROPIC_API_KEY"] != C_KEY
+    assert c_env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
     assert w.provider.chat_requests
     for headers, body in w.provider.chat_requests:
         assert headers.get("Authorization") == "Bearer " + D_KEY
