@@ -17,6 +17,7 @@ from bloomcall.contracts import (
     Limits,
     Outcome,
     Repository,
+    RelayServices,
     Request,
     Services,
 )
@@ -183,15 +184,18 @@ def _check_secrets(request: Request, cred: Credentials) -> None:
 
 
 TEST_URL_VARIABLE = "BLOOMCALL_TEST_DARKBLOOM_URL"
+TEST_ANTHROPIC_URL_VARIABLE = "BLOOMCALL_TEST_ANTHROPIC_URL"
 
 
 def production_services(env: Optional[Mapping[str, str]] = None) -> Services:
     """Wire the real implementations. Modules from later tracks load here, not at import.
 
     A non-empty BLOOMCALL_TEST_DARKBLOOM_URL in env replaces Darkbloom's base URL and marks the
-    run record with test_endpoint true. The variable is read from env only.
+    run record with test_endpoint true. BLOOMCALL_TEST_ANTHROPIC_URL does the same for the Claude
+    relay's upstream. Both are read from env only.
     """
     test_url = (env or {}).get(TEST_URL_VARIABLE) or None
+    test_anthropic = (env or {}).get(TEST_ANTHROPIC_URL_VARIABLE) or None
     try:
         import importlib
 
@@ -200,6 +204,7 @@ def production_services(env: Optional[Mapping[str, str]] = None) -> Services:
 
         workspace, bridge, runner = mod("workspace"), mod("bridge"), mod("runner")
         limits, records = mod("limits"), mod("records")
+        relay = mod("claude_relay")
         fetch_price, start_bridge, store_record = (
             bridge.fetch_price, bridge.start_bridge, records.store_record)
         if test_url is not None:
@@ -210,10 +215,18 @@ def production_services(env: Optional[Mapping[str, str]] = None) -> Services:
                              _f=bridge.start_bridge):
                 return _f(key, price, spend, deadline, clock, base_url=test_url)
 
-        def store_record(run_dir, record, _f=records.store_record):  # type: ignore
-            return _f(run_dir, dict(record, test_endpoint=test_url is not None))
+        def start_relay(key, spend, deadline, clock):
+            kwargs = {"clock": clock}
+            if test_anthropic is not None:
+                kwargs["upstream"] = test_anthropic
+            return relay.start_claude_relay(key, spend, deadline, **kwargs)
 
-        return Services(
+        marked = test_url is not None or test_anthropic is not None
+
+        def store_record(run_dir, record, _f=records.store_record):  # type: ignore
+            return _f(run_dir, dict(record, test_endpoint=marked))
+
+        return RelayServices(
             inspect_repository=workspace.inspect_repository,
             create_workspace=workspace.create_workspace,
             capture_candidate=workspace.capture_candidate,
@@ -230,6 +243,7 @@ def production_services(env: Optional[Mapping[str, str]] = None) -> Services:
             monotonic=time.monotonic,
             utcnow=lambda: datetime.now(timezone.utc),
             new_run_id=lambda: secrets.token_hex(16),
+            start_relay=start_relay,
         )
     except (ImportError, AttributeError):
         raise BloomError("internal_error")
