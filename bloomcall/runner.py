@@ -337,7 +337,7 @@ def _sandbox_refused(code: Optional[int], errfile: Any) -> bool:
         return False
     if code == _SANDBOX_EXIT and head.startswith(b"sandbox-exec:"):
         return True
-    return head.startswith(b"bwrap:")
+    return sys.platform.startswith("linux") and head.startswith(b"bwrap:")
 
 
 # ------------------------------------------------------------------ agent

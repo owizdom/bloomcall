@@ -51,7 +51,7 @@ The output folder gets one directory per job with its record and patch, a `resul
 - Send a request whose worst-case cost does not fit in what is left of `--budget`. For Claude the worst case is the input, counted by Anthropic's free token count and priced at the highest rate the request can incur, plus the longest reply it allows. When that does not fit, the reply limit is lowered, and below 1,024 tokens the request is refused. If a provider ever bills more than its own usage figures said, the run stops and the record shows the real amount.
 - Call a task solved. It says the tests passed, and a green patch can still be wrong, so read it.
 
-Claude's prices are Anthropic's list as of 3 November 2026, in one table in `bloomcall/claude_relay.py`. 1,359 offline tests cover the tool. Use it on code you can afford to have an agent modify.
+Claude's prices are Anthropic's list as of 3 November 2026, in one table in `bloomcall/claude_relay.py`. 1,379 offline tests cover the tool. Use it on code you can afford to have an agent modify.
 
 ## Experiment 4: eight repositories
 

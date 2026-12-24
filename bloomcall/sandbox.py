@@ -304,32 +304,61 @@ def linux_argv(arm, workspace, argv, *, bridge_port=None, socket_path=None, home
     work = _real(str(root))
     own = [work, _real(str(workspace.config)), _real(str(workspace.tmp)), _real(str(workspace.home))]
     runroot = _real(str(root.parent.parent))
+    forwarding = arm != "test" and bool(bridge_port) and bool(socket_path)
+    python = _real(sys.executable) if forwarding else None
     out = [bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net", "--new-session",
            "--die-with-parent", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
            "--bind", own[2], "/tmp"]
-    # RULINGS 91: every hidden path is a tmpfs, remounted read-only once the attempt's own
-    # directories are bound back into it. They come after the /tmp bind so one under /tmp is
-    # still hidden. A path inside an earlier hidden one is not mounted again.
+    # RULINGS 98: system directories that can hold a Unix socket are fresh tmpfs, remounted
+    # read-only at the end. They come before the tool binds and the attempt's own binds so
+    # that anything of those lying under /var/tmp is bound back on top.
+    system = []
+    for p in ("/run", "/var/run", "/var/tmp", "/var/lib/docker"):
+        real = _real(p)
+        if os.path.isdir(real) and real not in system:
+            system.append(real)
+    if forwarding and socket_dir and "/run" not in system:
+        system.append("/run")
+    for p in system:
+        out += ["--tmpfs", p]
+    # RULINGS 91 and 97: every hidden path is a tmpfs, remounted read-only once the attempt's
+    # own directories are bound back into it. Tool binds outside the home come first, so a
+    # hidden path always wins; a tool dir that is or contains a hidden path is dropped.
     hidden = [home]
     for p in (runroot, checkout, gitdir):
         if p != _MISSING and not any(p == h or p.startswith(h + "/") for h in hidden):
             hidden.append(p)
+    covered = [p for p in (runroot, checkout, gitdir) if p != _MISSING]
+    kept = []
+    wanted = list(tools)
+    if python:
+        wanted.append(os.path.dirname(python))
+    for t in wanted:
+        if t in kept or t == home:
+            continue
+        if any(t == h or h.startswith(t.rstrip("/") + "/") or t.startswith(h + "/") for h in covered):
+            continue
+        kept.append(t)
+    inside = [t for t in kept if t.startswith(home + "/")]
+    for t in kept:
+        if t not in inside:
+            out += ["--ro-bind", t, t]
     for p in hidden:
         out += ["--tmpfs", p]
-    for t in tools:
+    for t in inside:
         out += ["--ro-bind", t, t]
     for p in own:
         out += ["--bind", p, p]
     if os.path.lexists(work + "/.git"):  # a bind needs its source; a tree without .git has none to protect
         out += ["--ro-bind", work + "/.git", work + "/.git"]
-    for p in hidden:
-        out += ["--remount-ro", p]
     wrap = []
-    if arm != "test" and bridge_port and socket_path:
+    if forwarding:
         out += ["--ro-bind", FORWARDER, FORWARDER]
         if socket_dir:
-            out += ["--tmpfs", "/run", "--ro-bind", socket_dir, _INSIDE_DIR, "--remount-ro", "/run"]
-        wrap = [sys.executable, "-I", FORWARDER, "--port", str(int(bridge_port)), "--socket", socket_path, "--"]
+            out += ["--ro-bind", socket_dir, _INSIDE_DIR]
+        wrap = [python, "-I", FORWARDER, "--port", str(int(bridge_port)), "--socket", socket_path, "--"]
+    for p in hidden + system:
+        out += ["--remount-ro", p]
     return out + ["--"] + wrap + [str(a) for a in argv]
 
 
@@ -368,10 +397,25 @@ atexit.register(_release_all)
 
 
 class _Forward(object):
-    def __init__(self, srv, path):
-        self.srv, self.path = srv, path
+    def __init__(self, srv, path, thread=None):
+        self.srv, self.path, self.thread = srv, path, thread
+        self.stopped = False
 
     def stop(self):
+        self.stopped = True
+        try:
+            self.srv.shutdown(socket.SHUT_RDWR)  # wakes the accept thread on Linux
+        except OSError:
+            pass
+        try:  # macOS does not wake accept on shutdown or close; a connection does
+            wake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            wake.settimeout(1)
+            wake.connect(self.path)
+            wake.close()
+        except OSError:
+            pass
+        if self.thread is not None:
+            self.thread.join(5)
         try:
             self.srv.close()
         except OSError:
@@ -418,16 +462,24 @@ def start_socket_forward(port, socket_path):
         pump(up, c)
         c.close(); up.close()
 
+    handle_box = []
+
     def loop():
         while True:
             try:
                 c, _ = srv.accept()
             except OSError:
                 return
+            if handle_box and handle_box[0].stopped:
+                c.close()
+                return
             threading.Thread(target=serve, args=(c,), daemon=True).start()
 
-    threading.Thread(target=loop, daemon=True).start()
-    return _Forward(srv, socket_path)
+    thread = threading.Thread(target=loop, daemon=True)
+    handle = _Forward(srv, socket_path, thread)
+    handle_box.append(handle)
+    thread.start()
+    return handle
 
 
 __all__ = ["sandbox_argv", "linux_argv", "start_socket_forward", "release_forward", "SANDBOX_EXEC",
