@@ -1,4 +1,8 @@
 """Shared interfaces between tracks (spec 0009, draft 1 section 4.3)."""
+import contextlib
+import fcntl
+import os
+import stat
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -27,6 +31,7 @@ ERRORS = {
         "a supplied API key was found in the task, command, or candidate change.",
     ),
     "invalid_jobs": (2, "the jobs file is invalid."),
+    "invalid_jobs_count": (2, "--jobs must be an integer from 1 to 16."),
     "batch_apply": (2, "--apply is not supported in batch mode."),
     "unsupported_platform": (2, "this version requires a qualified macOS environment."),
     "git_missing": (2, "Git is required but was not found."),
@@ -190,6 +195,88 @@ class RelayServices(Services):
     """
 
     start_relay: Optional[Callable[..., Any]] = None
+
+
+# ------------------------------------------------------------ cross-process locks (spec 0013)
+
+
+def state_root_dir() -> str:
+    """$HOME/.local/state/bloomcall, where run records, the git directory and locks live."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return os.path.join(home, ".local", "state", "bloomcall")
+
+
+def _checked_directory(path: str, create: bool) -> None:
+    """lstat the directory: real, owned by this user, not group- or world-writable."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if not create:
+            raise BloomError("workspace_failed") from None
+        try:
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass  # another process created it first; it is checked below
+            st = os.lstat(path)
+        except OSError:
+            raise BloomError("workspace_failed") from None
+    except OSError:
+        raise BloomError("workspace_failed") from None
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+            or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        raise BloomError("workspace_failed")
+
+
+def ensure_state_root() -> str:
+    """Create the state root when missing and check it; parents above it are not judged."""
+    state = state_root_dir()
+    parent = os.path.dirname(state)
+    for path in (os.path.dirname(parent), parent):
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            raise BloomError("workspace_failed") from None
+    _checked_directory(state, True)
+    return state
+
+
+@contextlib.contextmanager
+def exclusive_lock(state: str, *parts: str):
+    """Hold a blocking exclusive flock on <state>/<parts...>, creating it on demand.
+
+    Directories between the state root and the file are created and lstat-checked; the lock
+    file is opened without following a symlink and must be a regular file owned by this user.
+    The descriptor is close-on-exec, so no child process keeps the lock.
+    """
+    path = state
+    for part in parts[:-1]:
+        path = os.path.join(path, part)
+        _checked_directory(path, True)
+    path = os.path.join(path, parts[-1])
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise BloomError("workspace_failed") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise BloomError("workspace_failed")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            raise BloomError("workspace_failed") from None
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
 
 
 __all__ = [

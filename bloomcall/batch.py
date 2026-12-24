@@ -3,6 +3,7 @@ import json
 import os
 import re
 import signal
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, TextIO
 
@@ -167,9 +168,133 @@ def _write_report(out_dir: Path, jobs: List[Dict[str, Any]], rows: List[Dict[str
     (out_dir / REPORT_NAME).write_text("\n".join(lines), encoding="utf-8")
 
 
+def _run_parallel(jobs: List[Dict[str, Any]], out: Path, results: Path,
+                  rows: List[Dict[str, Any]], done: set, spent: int, skipped: List[str],
+                  total: int, per_job: int, run_job: Callable[..., Any],
+                  parallel: int) -> Optional[int]:
+    """Spec 0013: up to `parallel` jobs at once in worker threads, started in file order.
+
+    A job starts only if its budget fits in what finished jobs left after every running job's full
+    per-job budget is reserved. Rows are appended in finish order under one lock. On a leak, an
+    accounting error or a signal no job starts; running jobs are stopped and waited for.
+    """
+    cond = threading.Condition()
+    state = {"code": None, "stopping": False, "spent": spent}  # type: Dict[str, Any]
+    running = {}  # type: Dict[str, Dict[str, Any]]
+    signalled = set()  # type: set
+    interrupted = [False]
+    threads = []  # type: List[threading.Thread]
+    stop = getattr(run_job, "stop", None)
+
+    def set_code(value: int) -> None:
+        if state["code"] is None or (state["code"] == 130 and value != 130):
+            state["code"] = value
+        state["stopping"] = True
+
+    def work(job: Dict[str, Any]) -> None:
+        job_id = job["id"]
+        record = None  # type: Optional[Dict[str, Any]]
+        status = "infra"
+        error = None  # type: Optional[str]
+        was_cancelled = False
+        try:
+            record = run_job(job, per_job)
+        except KeyboardInterrupt:
+            was_cancelled = True
+        except BloomError as exc:
+            error = exc.code
+            status = "refused" if error in _REFUSED else "infra"
+        except Exception:
+            status = "infra"
+        with cond:
+            try:
+                if was_cancelled or (record is not None and record.get("result") == "cancelled"):
+                    status = "cancelled"
+                    if not state["stopping"]:
+                        set_code(130)
+                else:
+                    if record is not None:
+                        status = _classify(record)
+                        error = record.get("error") or (
+                            record.get("result") if record.get("result") == "accounting_error"
+                            else None)
+                    if error == "secret_detected":
+                        set_code(2)
+                    elif error == "accounting_error":
+                        set_code(3)
+                _write_job_dir(out, job_id, record)
+                row = _row_for(job_id, record, status)
+                _append_row(results, row)
+                rows.append(row)
+                state["spent"] += row["cost_microusd"]
+            except Exception:
+                set_code(3)
+            finally:
+                running.pop(job_id, None)
+                cond.notify_all()
+
+    def on_signal(signum: int, frame: Any) -> None:
+        interrupted[0] = True
+
+    previous = {}  # type: Dict[int, Any]
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            previous[sig] = signal.signal(sig, on_signal)
+        except (ValueError, OSError):
+            pass
+    pending = [j for j in jobs if j["id"] not in done]
+    index = 0
+    try:
+        while True:
+            to_stop = []  # type: List[Dict[str, Any]]
+            to_start = None  # type: Optional[Dict[str, Any]]
+            with cond:
+                if interrupted[0] and not state["stopping"]:
+                    set_code(130)
+                if state["stopping"]:
+                    to_stop = [j for i, j in running.items() if i not in signalled]
+                    signalled.update(j["id"] for j in to_stop)
+                    if not running:
+                        break
+                elif index >= len(pending):
+                    if not running:
+                        break
+                elif len(running) < parallel:
+                    free = total - state["spent"] - per_job * len(running)
+                    if per_job <= free:
+                        to_start = pending[index]
+                        index += 1
+                        running[to_start["id"]] = to_start
+                    elif not running:
+                        skipped.extend(j["id"] for j in pending[index:])
+                        index = len(pending)
+                        continue
+                if to_start is None and not to_stop:
+                    cond.wait(0.05)
+            if stop is not None:
+                for job in to_stop:
+                    try:
+                        stop(job)
+                    except Exception:
+                        pass
+            if to_start is not None:
+                thread = threading.Thread(target=work, args=(to_start,))
+                threads.append(thread)
+                thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+    return state["code"]
+
+
 def run_batch(jobs: List[Dict[str, Any]], out_dir: Any, total_budget_microusd: int,
               per_job_budget_microusd: int, run_job: Callable[..., Any], *,
-              stdout: TextIO, stderr: TextIO) -> int:
+              stdout: TextIO, stderr: TextIO, parallel: int = 1) -> int:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     results = out / RESULTS_NAME
@@ -179,6 +304,14 @@ def run_batch(jobs: List[Dict[str, Any]], out_dir: Any, total_budget_microusd: i
     spent = sum(int(r.get("cost_microusd") or 0) for r in rows)
     skipped = []  # type: List[str]
     code = None  # type: Optional[int]
+    if parallel > 1:
+        code = _run_parallel(jobs, out, results, rows, done, spent, skipped,
+                             total_budget_microusd, per_job_budget_microusd, run_job, parallel)
+        _write_report(out, jobs, rows, skipped, [])
+        if code is None:
+            code = 4 if skipped else 0
+        stdout.write("bloomcall: batch finished; report in %s\n" % (out / REPORT_NAME))
+        return code
 
     def on_sigint(signum: int, frame: Any) -> None:
         raise KeyboardInterrupt()

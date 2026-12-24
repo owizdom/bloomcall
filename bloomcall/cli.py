@@ -1,8 +1,12 @@
 """Command line layer: argument parsing, credentials, preflight, result lines."""
+import json
 import os
 import re
 import secrets
+import signal
+import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -375,7 +379,7 @@ def main(
         return 3
 
 
-_BATCH_OPTIONS = {"--budget": "budget", "--per-job-budget": "per", "--out": "out"}
+_BATCH_OPTIONS = {"--budget": "budget", "--per-job-budget": "per", "--out": "out", "--jobs": "jobs"}
 
 
 def _parse_batch(argv: Sequence[str]) -> Tuple[str, Dict[str, str]]:
@@ -420,6 +424,7 @@ def _batch(argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: TextI
     import importlib
 
     jobs_arg, values = _parse_batch(argv)
+    parallel = _int_option(values.get("jobs", "1"), 1, 16, "invalid_jobs_count")
     total = _budget_microusd(values.get("budget", "10.00"))
     per_job = _budget_microusd(values.get("per", "3.00"))
     cwd = Path(cwd)
@@ -468,7 +473,126 @@ def _batch(argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: TextI
             raise BloomError(outcome.error or "internal_error")
         return dict(outcome.record, run_dir=str(run_dir))
 
-    return batch.run_batch(jobs, out_dir, total, per_job, run_job, stdout=stdout, stderr=stderr)
+    if parallel == 1:
+        return batch.run_batch(jobs, out_dir, total, per_job, run_job, stdout=stdout, stderr=stderr)
+
+    def check_job(job: Mapping[str, Any], budget_microusd: int) -> Request:
+        task, test = job["task"], job["test"]
+        if not _text_ok(task, 32768):
+            raise _fail("invalid_task")
+        if not _text_ok(test, 8192):
+            raise _fail("invalid_test")
+        request = Request(task, test, False, Limits(60, 1800, budget_microusd), mode)
+        _check_secrets(request, creds)
+        return request
+
+    child_run_job = _ChildRunner(env, mode, check_job)
+    return batch.run_batch(jobs, out_dir, total, per_job, child_run_job, stdout=stdout,
+                           stderr=stderr, parallel=parallel)
+
+
+_BOOTSTRAP = ("import sys; sys.path.insert(0, %r); "
+              "from bloomcall.cli import entrypoint; entrypoint()")
+
+
+def _money(microusd: int) -> str:
+    return "%d.%06d" % divmod(int(microusd), 1000000)
+
+
+class _ChildRunner(object):
+    """run_job for parallel batches: each job is a child process running the single-run CLI.
+
+    The child leads its own process group, so the batch forwards signals itself (RULINGS 83, 85).
+    """
+
+    def __init__(self, env: Mapping[str, str], mode: str, check: Any) -> None:
+        self._env = dict(env)
+        self._mode = mode
+        self._check = check
+        self._lock = threading.Lock()
+        self._procs = {}  # type: Dict[str, Any]
+        self._stopped = set()  # type: set
+
+    def stop(self, job: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._stopped.add(job["id"])
+            proc = self._procs.get(job["id"])
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGINT)
+                except OSError:
+                    pass
+
+    def __call__(self, job: Mapping[str, Any], budget_microusd: int) -> Dict[str, Any]:
+        job_id = job["id"]
+        self._check(job, budget_microusd)
+        repo_dir = job["repo"]
+        if not Path(repo_dir).is_dir():
+            raise _fail("not_repository")
+        package_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        argv = [sys.executable, "-c", _BOOTSTRAP % package_dir,
+                "--budget", _money(budget_microusd), "--test=" + job["test"], "--", job["task"]]
+        with self._lock:
+            if job_id in self._stopped:
+                raise KeyboardInterrupt()
+            try:
+                proc = subprocess.Popen(
+                    argv, cwd=repo_dir, env=self._env, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            except OSError:
+                raise _fail("internal_error") from None
+            self._procs[job_id] = proc
+        try:
+            out, _err = proc.communicate()
+        finally:
+            with self._lock:
+                self._procs.pop(job_id, None)
+        with self._lock:
+            was_stopped = job_id in self._stopped
+        loaded = self._load_record(out)
+        if loaded is not None:
+            return loaded
+        return self._unreadable(budget_microusd, was_stopped)
+
+    def _load_record(self, out: bytes) -> Optional[Dict[str, Any]]:
+        line = None
+        for text in out.decode("utf-8", "replace").splitlines():
+            if text.startswith("Record: "):
+                line = text[len("Record: "):].strip()
+        if not line:
+            return None
+        home = self._env.get("HOME") or os.path.expanduser("~")
+        if line == "~" or line.startswith("~/"):
+            line = home + line[1:]
+        runs = os.path.realpath(os.path.join(home, ".local", "state", "bloomcall", "runs"))
+        path = os.path.realpath(line)
+        if os.path.basename(path) != "run.json" or not path.startswith(runs + os.sep):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                record = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        return dict(record, run_dir=os.path.dirname(path))
+
+    def _unreadable(self, budget_microusd: int, was_stopped: bool) -> Dict[str, Any]:
+        """RULINGS 84: no readable Record line, so the whole per-job budget counts as spent."""
+        block = {"status": "unknown", "known_microusd": 0,
+                 "unknown_microusd": budget_microusd if self._mode == "darkbloom_only" else 0,
+                 "active_microusd": 0}
+        other = {"status": "unknown", "known_microusd": 0, "unknown_microusd": 0,
+                 "active_microusd": 0}
+        return {
+            "schema_version": 1, "run_id": None, "state": "finished",
+            "result": "cancelled" if was_stopped else "error",
+            "error": "cancelled" if was_stopped else "internal_error",
+            "exit_code": 130 if was_stopped else 3, "elapsed_ms": 0, "winner": None,
+            "patch": None, "darkbloom": block, "claude": other,
+            "cost": {"known_microusd": 0, "unknown_microusd": budget_microusd,
+                     "active_microusd": 0, "accounted_microusd": budget_microusd},
+        }
 
 
 def _report(outcome: Outcome, stdout: TextIO, stderr: TextIO) -> int:

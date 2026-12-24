@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from .contracts import (AgentResult, BloomError, Credentials, Request, TestResult,
-                        Workspace)
+                        Workspace, exclusive_lock)
 from .limits import claude_allowance
 from .sandbox import developer_bin, sandbox_argv, state_bin_dir
 
@@ -54,7 +54,10 @@ def _checked_dir(path: str, create: bool) -> None:
         if not create:
             raise BloomError("workspace_failed") from None
         try:
-            os.mkdir(path, 0o700)
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass  # another process created it first; it is checked below
             st = os.lstat(path)
         except OSError:
             raise BloomError("workspace_failed") from None
@@ -94,25 +97,26 @@ def _real_git_dir(workspace: Workspace) -> Optional[str]:
             raise BloomError("workspace_failed") from None
     _checked_dir(state, True)
     _checked_dir(target, True)
-    try:
-        names = os.listdir(target)
-        for name in names:
-            path = os.path.join(target, name)
-            st = os.lstat(path)
-            if stat.S_ISDIR(st.st_mode):
-                raise BloomError("workspace_failed")
-        for name in names:
-            path = os.path.join(target, name)
-            if name == "git" and os.path.islink(path) and os.readlink(path) == real:
-                continue
-            os.unlink(path)
-        link = os.path.join(target, "git")
-        if not os.path.lexists(link):
-            os.symlink(real, link)
-    except BloomError:
-        raise
-    except OSError:
-        raise BloomError("workspace_failed") from None
+    with exclusive_lock(state, "bin.lock"):
+        try:
+            names = os.listdir(target)
+            for name in names:
+                path = os.path.join(target, name)
+                st = os.lstat(path)
+                if stat.S_ISDIR(st.st_mode):
+                    raise BloomError("workspace_failed")
+            for name in names:
+                path = os.path.join(target, name)
+                if name == "git" and os.path.islink(path) and os.readlink(path) == real:
+                    continue
+                os.unlink(path)
+            link = os.path.join(target, "git")
+            if not os.path.lexists(link):
+                os.symlink(real, link)
+        except BloomError:
+            raise
+        except OSError:
+            raise BloomError("workspace_failed") from None
     return target
 
 
