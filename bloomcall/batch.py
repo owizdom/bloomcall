@@ -17,6 +17,10 @@ REPORT_NAME = "report.md"
 _REFUSED = ("dirty_repository", "not_repository", "unsupported_repository")
 
 
+class NotStarted(KeyboardInterrupt):
+    """A job was stopped after admission but before its child existed: no row (RULINGS 89)."""
+
+
 class JobsError(BloomError):
     """invalid_jobs with a one-line detail naming the offending line."""
 
@@ -197,8 +201,11 @@ def _run_parallel(jobs: List[Dict[str, Any]], out: Path, results: Path,
         status = "infra"
         error = None  # type: Optional[str]
         was_cancelled = False
+        not_started = False
         try:
             record = run_job(job, per_job)
+        except NotStarted:
+            not_started = True
         except KeyboardInterrupt:
             was_cancelled = True
         except BloomError as exc:
@@ -206,6 +213,11 @@ def _run_parallel(jobs: List[Dict[str, Any]], out: Path, results: Path,
             status = "refused" if error in _REFUSED else "infra"
         except Exception:
             status = "infra"
+        if not_started:
+            with cond:
+                running.pop(job_id, None)
+                cond.notify_all()
+            return
         with cond:
             try:
                 if was_cancelled or (record is not None and record.get("result") == "cancelled"):

@@ -486,13 +486,22 @@ def _batch(argv: Sequence[str], cwd: Path, env: Mapping[str, str], stdout: TextI
         _check_secrets(request, creds)
         return request
 
-    child_run_job = _ChildRunner(env, mode, check_job)
+    child_env = dict(env)
+    key_file = child_env.get("HEARTH_API_KEY_FILE")
+    if key_file and not os.path.isabs(key_file):
+        child_env["HEARTH_API_KEY_FILE"] = os.path.join(str(cwd), key_file)
+    child_run_job = _ChildRunner(child_env, mode, check_job)
     return batch.run_batch(jobs, out_dir, total, per_job, child_run_job, stdout=stdout,
                            stderr=stderr, parallel=parallel)
 
 
 _BOOTSTRAP = ("import sys; sys.path.insert(0, %r); "
               "from bloomcall.cli import entrypoint; entrypoint()")
+
+
+def batch_module() -> Any:
+    import importlib
+    return importlib.import_module("bloomcall.batch")
 
 
 def _money(microusd: int) -> str:
@@ -530,11 +539,11 @@ class _ChildRunner(object):
         if not Path(repo_dir).is_dir():
             raise _fail("not_repository")
         package_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        argv = [sys.executable, "-c", _BOOTSTRAP % package_dir,
+        argv = [sys.executable, "-I", "-c", _BOOTSTRAP % package_dir,
                 "--budget", _money(budget_microusd), "--test=" + job["test"], "--", job["task"]]
         with self._lock:
             if job_id in self._stopped:
-                raise KeyboardInterrupt()
+                raise batch_module().NotStarted()
             try:
                 proc = subprocess.Popen(
                     argv, cwd=repo_dir, env=self._env, stdin=subprocess.DEVNULL,
@@ -552,6 +561,8 @@ class _ChildRunner(object):
         loaded = self._load_record(out)
         if loaded is not None:
             return loaded
+        if proc.returncode == 2 and not was_stopped:
+            raise _fail("dirty_repository")  # refused before any run or request (RULINGS 88)
         return self._unreadable(budget_microusd, was_stopped)
 
     def _load_record(self, out: bytes) -> Optional[Dict[str, Any]]:
