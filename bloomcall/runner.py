@@ -144,6 +144,9 @@ def _agent_env(arm: str, workspace: Workspace, credentials: Credentials, bridge:
         raise BloomError("agent_launch_failed")
     env["ANTHROPIC_BASE_URL"] = bridge.url
     env["ANTHROPIC_API_KEY"] = bridge.client_key
+    if arm == "c":  # the only small model the relay allows (RULINGS 80)
+        env["ANTHROPIC_SMALL_FAST_MODEL"] = "claude-haiku-5-5"
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = "claude-haiku-5-5"
     return env
 
 

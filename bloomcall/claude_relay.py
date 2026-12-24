@@ -139,6 +139,7 @@ class _SseUsage(object):
         self.start = None  # type: Optional[Dict[str, int]]
         self.start_seen = False
         self.output = None  # type: Optional[int]
+        self.bad_delta = False
 
     def feed(self, chunk: bytes) -> None:
         self._pending += chunk
@@ -168,9 +169,11 @@ class _SseUsage(object):
             usage = event.get("usage")
             if isinstance(usage, dict) and _is_count(usage.get("output_tokens")):
                 self.output = usage["output_tokens"]
+            else:
+                self.bad_delta = True  # RULINGS 80: the whole stream's usage is unreadable
 
     def tokens(self) -> Optional[Dict[str, int]]:
-        if self.start is None or self.output is None:
+        if self.bad_delta or self.start is None or self.output is None:
             return None
         return dict(self.start, output=self.output)
 
@@ -208,6 +211,7 @@ class RelayHandle(object):
         return sorted(rows, key=lambda r: r["request"])
 
     def stop(self) -> None:
+        self._state["stopped"] = True
         if not self._stopped:
             self._stopped = True
             self._server.shutdown()
@@ -232,10 +236,11 @@ def start_claude_relay(key: str, spend: Any, deadline: float, *,
     lock = threading.Lock()
     reserve_lock = threading.Lock()
     state = {"accounting": False, "denied": False, "calls": [], "requests": 0, "inflight": 0,
+             "stopped": False,
              "idle": threading.Condition(threading.Lock())}  # type: Dict[str, Any]
 
     def latched() -> bool:
-        return state["accounting"] or state["denied"]
+        return state["accounting"] or state["denied"] or state["stopped"]
 
     def enter() -> None:
         with state["idle"]:
@@ -292,6 +297,8 @@ def start_claude_relay(key: str, spend: Any, deadline: float, *,
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.close_connection = True
             for name, value in (extra or {}).items():
                 self.send_header(name, value)
             self.end_headers()
@@ -355,6 +362,9 @@ def start_claude_relay(key: str, spend: Any, deadline: float, *,
             if not self.key_ok():
                 self.error(401, "authentication_error", "invalid x-api-key")
                 return
+            if latched():
+                self.error(529, "overloaded_error", _FAIL)
+                return
             enter()
             try:
                 if path == PATH_COUNT:
@@ -366,7 +376,7 @@ def start_claude_relay(key: str, spend: Any, deadline: float, *,
 
         def count_tokens(self, raw):
             remaining = deadline - clock()
-            if remaining <= 0:
+            if remaining <= 0 or latched():
                 self.error(529, "overloaded_error", _FAIL)
                 return
             try:
@@ -436,12 +446,17 @@ def start_claude_relay(key: str, spend: Any, deadline: float, *,
                     else:
                         self.error(529, "overloaded_error", _FAIL)
                     return
+                if latched():  # latched since the check above: settle at zero, send nothing
+                    try:
+                        spend.settle(reservation, 0)
+                    except BloomError:
+                        state["accounting"] = True
+                    self.error(529, "overloaded_error", _FAIL)
+                    return
                 with lock:
                     state["requests"] += 1
                     number = state["requests"]
-            data = raw
-            if lowered != max_tokens:
-                data = json.dumps(dict(body, max_tokens=lowered)).encode("utf-8")
+            data = json.dumps(dict(body, max_tokens=lowered)).encode("utf-8")
             self.forward(data, model, lowered, reserved, reservation, number, bool(
                 body.get("stream") is True))
 
