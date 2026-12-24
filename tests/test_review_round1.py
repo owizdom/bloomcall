@@ -883,20 +883,32 @@ def test_the_bridge_client_key_has_at_least_43_characters(bridge_env):
 # =================================================================================== finding 9
 
 
-def test_claude_reporting_more_than_its_allowance_ends_the_run_accounting_error(world):
-    """Rulings 44, 45, 50. On HEAD the run ends result "error"; the record already holds the cost."""
-    w = world(d={"edits": {"calc.py": STILL_WRONG}, "requests": 2},
-              c={"edits": {"calc.py": FIXED}, "cost": 3.0})
-    code, out, err = w.run(w.argv("--budget", "0.50"))
-    rec = w.record()
-    assert len(w.control.by_arm("c")) == 1
-    assert code == 3, (code, out, err)
-    assert rec["result"] == "accounting_error" and rec["error"] == "accounting_error"
-    assert rec["exit_code"] == 3
-    assert rec["claude"]["known_microusd"] == 3000000
-    assert rec["cost"]["known_microusd"] == rec["darkbloom"]["known_microusd"] + 3000000
-    assert rec["cost"]["known_microusd"] > rec["limits"]["budget_microusd"]
-    assert printed_total_micro(out) == rec["cost"]["known_microusd"]
-    assert "Claude: " in out and "cost $3.000000;" in out.split("Claude: ", 1)[1].splitlines()[0]
-    assert rec["winner"] is None and rec["patch"] is None
-    w.assert_checkout_untouched()
+def test_claude_charged_more_than_its_reservation_ends_the_run_accounting_error(world):
+    """Rulings 44, 45, 50, 74. Spec 0012: the over-charge comes from the relay's settlement of one
+    Anthropic answer, not from a cost Claude Code reports. The record already holds the cost."""
+    from tests.test_claude_relay import Upstream, jreply, sse_reply
+
+    up = Upstream()
+    try:
+        up.count = lambda body: jreply(200, {"input_tokens": 1000})
+        # reserved 4,000 + 24,480 = 28,480; settled 4,000 + 80,000 = 84,000, above the 50,000 budget
+        up.default = lambda body: sse_reply(input_tokens=1000, output_tokens=4000)
+        w = world(d={"edits": {"calc.py": STILL_WRONG}, "requests": 2},
+                  c={"edits": {"calc.py": FIXED}, "requests": 1, "max_tokens": 1024})
+        code, out, err = w.run(w.argv("--budget", "0.05"),
+                               env=w.env(BLOOMCALL_TEST_ANTHROPIC_URL=up.url))
+        rec = w.record()
+        assert len(w.control.by_arm("c")) == 1
+        assert code == 3, (code, out, err)
+        assert rec["result"] == "accounting_error" and rec["error"] == "accounting_error"
+        assert rec["exit_code"] == 3
+        assert rec["claude"]["known_microusd"] == 84000
+        assert rec["cost"]["known_microusd"] == rec["darkbloom"]["known_microusd"] + 84000
+        assert rec["cost"]["known_microusd"] > rec["limits"]["budget_microusd"]
+        assert printed_total_micro(out) == rec["cost"]["known_microusd"]
+        assert "Claude: " in out and "cost $0.084000;" in out.split("Claude: ", 1)[1].splitlines()[0]
+        assert rec["winner"] is None and rec["patch"] is None
+        assert len(up.msgs()) == 1
+        w.assert_checkout_untouched()
+    finally:
+        up.stop()

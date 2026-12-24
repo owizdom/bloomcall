@@ -5,11 +5,11 @@ Copied by tests/test_integration.py into a private bin directory together with
 fake_agent.py (a copy of tests/fixtures/agent/claude) and config.json. Inside the sandbox
 it cannot write outside its workspace, so it talks to the test over a Unix socket named in
 config.json: it announces the launch, receives the script for this launch, optionally sends
-upstream requests through the bridge (the Darkbloom arm only), runs the scripted fake agent
+upstream requests through the bridge or relay, runs the scripted fake agent
 with that script, and reports its end.
 
 Script keys beyond the fake agent's own: requests (int), the number of POST /v1/messages the
-Darkbloom arm sends to ANTHROPIC_BASE_URL with ANTHROPIC_API_KEY as x-api-key.
+arm sends to ANTHROPIC_BASE_URL with ANTHROPIC_API_KEY as x-api-key.
 """
 import json
 import os
@@ -37,7 +37,11 @@ def rpc(message):
     return json.loads(data.decode("utf-8")) if data.strip() else {}
 
 
-arm = "d" if "ANTHROPIC_BASE_URL" in os.environ else "c"
+# Both arms get an ANTHROPIC_BASE_URL (the bridge for d, the Claude relay for c; spec 0012), so
+# the arm comes from the working directory, <run>/<arm>/tree.
+arm = os.path.basename(os.path.dirname(os.getcwd()))
+if arm not in ("d", "c"):
+    arm = "c"
 tmpdir = os.environ["TMPDIR"]
 script = rpc({"event": "launch", "arm": arm, "argv": sys.argv, "cwd": os.getcwd(),
               "env": dict(os.environ)})

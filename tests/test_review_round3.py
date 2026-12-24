@@ -124,9 +124,11 @@ class Env(object):
     def envs(self):
         from bloomcall.contracts import Credentials
         creds = Credentials(darkbloom="D_TEST_CREDENTIAL_123456789", anthropic="A_TEST_CREDENTIAL_123456789")
+        import types
+        relay = types.SimpleNamespace(url="http://127.0.0.1:45901", client_key="relay-client-key")
         return {"base": self.runner._base_env(self.ws),
                 "test": self.runner._test_env(self.ws),
-                "agent": self.runner._agent_env("c", self.ws, creds, None)}
+                "agent": self.runner._agent_env("c", self.ws, creds, relay)}
 
 
 @pytest.fixture

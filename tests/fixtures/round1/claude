@@ -33,7 +33,10 @@ def rpc(message):
     return json.loads(data.decode("utf-8")) if data.strip() else {}
 
 
-arm = "d" if "ANTHROPIC_BASE_URL" in os.environ else "c"
+# Both arms get an ANTHROPIC_BASE_URL (spec 0012), so the arm comes from <run>/<arm>/tree.
+arm = os.path.basename(os.path.dirname(os.getcwd()))
+if arm not in ("d", "c"):
+    arm = "c"
 tmpdir = os.environ["TMPDIR"]
 script = rpc({"event": "launch", "arm": arm, "argv": sys.argv, "cwd": os.getcwd(),
               "env": dict(os.environ)})
