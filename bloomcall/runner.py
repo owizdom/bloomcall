@@ -12,6 +12,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from decimal import Decimal, InvalidOperation
@@ -21,13 +22,13 @@ from urllib.parse import urlsplit
 from .contracts import (AgentResult, BloomError, Credentials, Request, TestResult,
                         Workspace, exclusive_lock)
 from .limits import claude_allowance
-from .sandbox import developer_bin, sandbox_argv, state_bin_dir
+from .sandbox import developer_bin, release_forward, sandbox_argv, state_bin_dir
 
 MODEL = "claude-opus-5-5"
 GRACE_SECONDS = 2.0
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 _ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "USER", "LOGNAME")
-_SANDBOX_EXIT = 71  # sandbox-exec could not apply the profile or exec the program
+_SANDBOX_EXIT = 71  # the sandbox (sandbox-exec or bwrap) could not start the program
 
 
 def build_prompt(task: str, test: str) -> str:
@@ -185,10 +186,60 @@ def _killpg(pgid: int, sig: int) -> bool:
         return False
 
 
+def _forwarder_pids(root: int) -> List[int]:
+    """Pids of netns_forward.py processes below root (Linux only; none elsewhere)."""
+    if not sys.platform.startswith("linux"):
+        return []
+    parents = {}  # type: Dict[int, int]
+    found = []  # type: List[int]
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name, "rb") as handle:
+                stat_text = handle.read().decode("utf-8", "replace")
+            parents[int(name)] = int(stat_text.rsplit(")", 1)[1].split()[1])
+            with open("/proc/%s/cmdline" % name, "rb") as handle:
+                if b"netns_forward.py" in handle.read():
+                    found.append(int(name))
+        except (OSError, ValueError, IndexError):
+            continue
+    below = []
+    for pid in found:
+        seen = pid
+        for _ in range(64):
+            seen = parents.get(seen, 0)
+            if seen == root:
+                below.append(pid)
+                break
+            if seen <= 1:
+                break
+    return below
+
+
 def _stop_group(proc: "subprocess.Popen") -> None:
     """SIGTERM the group, wait at most two seconds for every member, then SIGKILL."""
     pgid = proc.pid
-    if _killpg(pgid, signal.SIGTERM):
+    # bwrap dies on SIGTERM and takes its namespace with it at once. On Linux the agent's
+    # forwarder gets the signal instead and passes it on, so the two second grace is real.
+    targets = _forwarder_pids(pgid)
+    if targets:
+        for pid in targets:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        end = time.monotonic() + GRACE_SECONDS
+        while time.monotonic() < end:
+            proc.poll()
+            if not _killpg(pgid, 0):
+                break
+            time.sleep(0.02)
+    elif _killpg(pgid, signal.SIGTERM):
         end = time.monotonic() + GRACE_SECONDS
         while time.monotonic() < end:
             proc.poll()
@@ -272,14 +323,21 @@ def _elapsed_ms(start: float, clock: Callable[[], float]) -> int:
 
 
 def _sandbox_refused(code: Optional[int], errfile: Any) -> bool:
-    if code != _SANDBOX_EXIT:
+    """The sandbox itself failed to start the program (RULINGS 94).
+
+    sandbox-exec exits 71 and says so first on stderr. bwrap exits 1 and says so first on
+    stderr; the command's own exit 71 alone is never a refusal.
+    """
+    if code is None or code == 0:
         return False
     try:
         errfile.seek(0)
         head = errfile.read(512)
     except OSError:
         return False
-    return head.startswith(b"sandbox-exec:")
+    if code == _SANDBOX_EXIT and head.startswith(b"sandbox-exec:"):
+        return True
+    return head.startswith(b"bwrap:")
 
 
 # ------------------------------------------------------------------ agent
@@ -370,16 +428,19 @@ def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Cre
         argv += ["--max-budget-usd", _micro_string(_claude_budget(spend))]
     port = urlsplit(bridge.url).port
     command = sandbox_argv(arm, workspace, argv, bridge_port=port)
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc, expired = _run_child(command, str(workspace.root), env, out, err,
-                                   "agent_launch_failed", deadline, clock,
-                                   _latch_halt(bridge, clock))
-        elapsed = _elapsed_ms(start, clock)
-        code = proc.returncode
-        if _sandbox_refused(code, err):
-            raise BloomError("sandbox_failed")
-        out.seek(0)
-        text = out.read(MAX_OUTPUT_BYTES).decode("utf-8", "replace")
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc, expired = _run_child(command, str(workspace.root), env, out, err,
+                                       "agent_launch_failed", deadline, clock,
+                                       _latch_halt(bridge, clock))
+            elapsed = _elapsed_ms(start, clock)
+            code = proc.returncode
+            if _sandbox_refused(code, err):
+                raise BloomError("sandbox_failed")
+            out.seek(0)
+            text = out.read(MAX_OUTPUT_BYTES).decode("utf-8", "replace")
+    finally:
+        release_forward(workspace)  # the host forwarder lives as long as the attempt's agent
     if _latch(bridge, "accounting_error"):
         return AgentResult("accounting_error", code, None, elapsed, None)
     if _latch(bridge, "budget_denied"):
@@ -394,6 +455,8 @@ def run_agent(arm: str, request: Request, workspace: Workspace, credentials: Cre
     if parsed is not None and parsed.get("subtype") == "error_max_turns":
         status = "turn_limit"
     elif expired:
+        if sys.platform.startswith("linux") and code is not None and 128 < code < 160:
+            code = 128 - code  # the forwarder reports a signal as 128+N; the record keeps -N
         return AgentResult("wall_limit", code, None, elapsed, None)
     elif arm == "d" and _leak_detected(bridge):
         status = "tool_leak"

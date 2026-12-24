@@ -1,4 +1,4 @@
-"""macOS sandbox-exec profile for the agents and the user's test command.
+"""Sandbox for the agents and the user's test command: sandbox-exec on macOS, bwrap on Linux.
 
 Spec 0009 section 4.5. The profile is derived from the Experiment 2 profile. Reads are closed
 outside the attempt's own directories, the toolchain and the system; writes are open only inside
@@ -8,11 +8,18 @@ and the run record are denied; the network depends on the arm:
   d     loopback to the attempt's own bridge only
   c     loopback to the attempt's own Claude relay only (spec 0012); no direct Anthropic access
   test  none
+
+On Linux (spec 0014) linux_argv builds the bubblewrap command with the same rules.
 """
+import atexit
 import os
 import pwd
 import shutil
+import socket
 import subprocess
+import sys
+import tempfile
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -130,6 +137,8 @@ def _developer_dir() -> Optional[str]:
     The answer is reused while subprocess.run is the same function, so a test that replaces it
     gets a fresh lookup.
     """
+    if sys.platform.startswith("linux"):
+        return None
     run = subprocess.run
     if _cached and _cached[0][0] is run:
         return _cached[0][1]
@@ -157,6 +166,8 @@ def developer_bin() -> Optional[str]:
     temp directory. The sandbox denies that write, so each call would re-run xcodebuild to find
     the tool (RULINGS 62). Children get this directory ahead of /usr/bin instead.
     """
+    if sys.platform.startswith("linux"):
+        return None
     path = _developer_dir()
     if not path or not os.path.isabs(path):
         return None
@@ -212,6 +223,15 @@ def sandbox_argv(arm: str, workspace: Workspace, argv: Sequence[str],
     """
     if arm not in ARMS:
         raise BloomError("sandbox_failed")
+    if sys.platform.startswith("linux"):
+        bwrap = _find_bwrap()
+        if arm != "test" and bridge_port:
+            # RULINGS 92: the forwarder's socket lives in a short directory of its own.
+            return linux_argv(arm, workspace, argv, bridge_port=bridge_port,
+                              socket_path=_INSIDE_SOCKET, socket_dir=_attach_forward(workspace, bridge_port),
+                              bwrap=bwrap)
+        # Without a port an agent arm has no forwarder and so no network at all.
+        return linux_argv(arm, workspace, argv, bwrap=bwrap)
     if not os.access(SANDBOX_EXEC, os.X_OK):
         raise BloomError("sandbox_unavailable")
     home = _real_home()
@@ -246,4 +266,169 @@ def sandbox_argv(arm: str, workspace: Workspace, argv: Sequence[str],
     return out + [str(a) for a in argv]
 
 
-__all__ = ["sandbox_argv", "SANDBOX_EXEC", "state_bin_dir"]
+FORWARDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "netns_forward.py")
+
+
+def _find_bwrap():
+    import re
+    found = shutil.which("bwrap")
+    if not found:
+        raise BloomError("sandbox_unavailable")
+    try:
+        v = subprocess.run([found, "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+        m = re.search(rb"(\d+)\.(\d+)", v.stdout)
+        if v.returncode != 0 or not m or (int(m.group(1)), int(m.group(2))) < (0, 4):
+            raise BloomError("sandbox_unavailable")
+        probe = subprocess.run([found, "--unshare-user", "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "true"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        raise BloomError("sandbox_unavailable") from None
+    if probe.returncode != 0:
+        raise BloomError("sandbox_unavailable")
+    return found
+
+
+def linux_argv(arm, workspace, argv, *, bridge_port=None, socket_path=None, home=None, tools=None,
+               bwrap="/usr/bin/bwrap", socket_dir=None):
+    """The bubblewrap argv for one arm. Pure: it touches nothing and runs nothing.
+
+    socket_dir, when given, is the host directory holding the forwarder's socket; it is bound
+    read-only at /run/bloomcall (RULINGS 92) and socket_path names the socket as seen inside.
+    """
+    if arm not in ARMS:
+        raise BloomError("sandbox_failed")
+    home = _real(home) if home else _real_home()
+    tools = _tool_dirs(home) if tools is None else tools
+    root = Path(workspace.root)
+    checkout, gitdir = _git_locations(root)
+    work = _real(str(root))
+    own = [work, _real(str(workspace.config)), _real(str(workspace.tmp)), _real(str(workspace.home))]
+    runroot = _real(str(root.parent.parent))
+    out = [bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net", "--new-session",
+           "--die-with-parent", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+           "--bind", own[2], "/tmp"]
+    # RULINGS 91: every hidden path is a tmpfs, remounted read-only once the attempt's own
+    # directories are bound back into it. They come after the /tmp bind so one under /tmp is
+    # still hidden. A path inside an earlier hidden one is not mounted again.
+    hidden = [home]
+    for p in (runroot, checkout, gitdir):
+        if p != _MISSING and not any(p == h or p.startswith(h + "/") for h in hidden):
+            hidden.append(p)
+    for p in hidden:
+        out += ["--tmpfs", p]
+    for t in tools:
+        out += ["--ro-bind", t, t]
+    for p in own:
+        out += ["--bind", p, p]
+    if os.path.lexists(work + "/.git"):  # a bind needs its source; a tree without .git has none to protect
+        out += ["--ro-bind", work + "/.git", work + "/.git"]
+    for p in hidden:
+        out += ["--remount-ro", p]
+    wrap = []
+    if arm != "test" and bridge_port and socket_path:
+        out += ["--ro-bind", FORWARDER, FORWARDER]
+        if socket_dir:
+            out += ["--tmpfs", "/run", "--ro-bind", socket_dir, _INSIDE_DIR, "--remount-ro", "/run"]
+        wrap = [sys.executable, "-I", FORWARDER, "--port", str(int(bridge_port)), "--socket", socket_path, "--"]
+    return out + ["--"] + wrap + [str(a) for a in argv]
+
+
+_INSIDE_DIR = "/run/bloomcall"
+_INSIDE_SOCKET = _INSIDE_DIR + "/s"
+_forwards = {}  # real attempt tmp -> [(handle, host directory)]
+
+
+def _attach_forward(workspace, port):
+    """Start a host forwarder in a short directory of its own; returns that directory (RULINGS 92)."""
+    directory = tempfile.mkdtemp(prefix="bc-")
+    try:
+        handle = start_socket_forward(port, os.path.join(directory, "s"))
+    except OSError:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise BloomError("sandbox_failed") from None
+    _forwards.setdefault(_real(str(workspace.tmp)), []).append((handle, directory))
+    return directory
+
+
+def release_forward(workspace) -> None:
+    """Stop the attempt's host forwarders and remove their directories. Safe to repeat."""
+    for handle, directory in _forwards.pop(_real(str(workspace.tmp)), []):
+        handle.stop()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _release_all() -> None:
+    for key in list(_forwards):
+        for handle, directory in _forwards.pop(key):
+            handle.stop()
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+atexit.register(_release_all)
+
+
+class _Forward(object):
+    def __init__(self, srv, path):
+        self.srv, self.path = srv, path
+
+    def stop(self):
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
+def start_socket_forward(port, socket_path):
+    try:
+        os.unlink(socket_path)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(socket_path)
+    srv.listen(32)
+
+    def pump(a, b):
+        try:
+            while True:
+                d = a.recv(65536)
+                if not d:
+                    break
+                b.sendall(d)
+        except OSError:
+            pass
+        finally:
+            for s in (a, b):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def serve(c):
+        try:
+            up = socket.create_connection(("127.0.0.1", port), timeout=10)
+        except OSError:
+            c.close()
+            return
+        up.settimeout(None)
+        threading.Thread(target=pump, args=(c, up), daemon=True).start()
+        pump(up, c)
+        c.close(); up.close()
+
+    def loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return _Forward(srv, socket_path)
+
+
+__all__ = ["sandbox_argv", "linux_argv", "start_socket_forward", "release_forward", "SANDBOX_EXEC",
+           "state_bin_dir"]

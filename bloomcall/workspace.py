@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
+from .sandbox import release_forward
 from .contracts import (BloomError, Candidate, Repository, Workspace, ensure_state_root,
                         exclusive_lock)
 
@@ -241,6 +242,7 @@ def _rmtree(path: Path) -> None:
 
 
 def remove_workspace(repo: Repository, workspace: Workspace) -> None:
+    release_forward(workspace)
     root = Path(workspace.root)
     recorded = _RECORDS.get(str(root))
     admin = recorded[1] if recorded else None
