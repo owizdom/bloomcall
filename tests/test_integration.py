@@ -229,6 +229,10 @@ class World(object):
         shutil.copy(str(FIXTURES / "agent" / "claude"), str(self.bin / "fake_agent.py"))
         (self.bin / "config.json").write_text(json.dumps({"socket": os.path.join(sockdir, "c.sock")}))
         self.path = str(self.bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
+        if sys.platform.startswith("linux"):
+            # RULINGS 98 hides /var/tmp, so the control socket's directory goes on PATH: tool
+            # directories are the one thing the Linux sandbox binds back read-only.
+            self.path = sockdir + os.pathsep + self.path
         # The runner and the sandbox read the process environment, not the env handed to main.
         monkeypatch.setenv("PATH", self.path)
         for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "DARKBLOOM_API_KEY", "HEARTH_API_KEY_FILE"):
