@@ -47,7 +47,22 @@ Claude goes through a local relay that prices each request before sending it. Th
 
 The output folder holds one directory per job with its `run.json` and `change.patch`, a `results.jsonl` row per finished job, and a `report.md` with per-job results and totals. Rerun the same command with the same `--out` and it resumes: finished jobs are not run again, and their cost counts against the total. A job that does not fit in the remaining budget is skipped, and the exit code is 4.
 
-Status: 1,209 offline tests cover the tool, and Experiment 3 ran it against the live services. The default Darkbloom model is qwen4-35b-a3b. It needs macOS and Claude Code on your PATH. Use it on code you can afford to have an agent modify.
+Status: 1,220 offline tests cover the tool, and Experiments 3 and 4 ran it against the live services. The default Darkbloom model is qwen4-35b-a3b. It needs macOS and Claude Code on your PATH. Use it on code you can afford to have an agent modify.
+
+## Experiment 4: 40 of 48 tasks from eight repositories on Darkbloom alone
+
+The question was whether Experiment 3's 8 of 8 held beyond one repository. Tasks were cut the same way from eight public repositories (pester, pollen, culprit, wilt, rung, glean, cowrie, yukon-model): commits after 2026-07-01 whose own tests fail before the commit and pass after it. 61 were cut and 48 checked out red then green. They ran as one `bloomcall batch` on qwen4-35b-a3b, one attempt each, Darkbloom only, 20 cents per job.
+
+| | |
+|---|---|
+| Tests passed | 40 of 48 (83%, 95% interval 70% to 91%) |
+| Total cost | $1.08; median task 0.7 cents |
+| Median time | 233 seconds |
+| By repository | glean 8/8, yukon-model 7/7, culprit 2/2, wilt 1/1, rung 5/6, cowrie 5/7, pester 3/4, pollen 8/12 |
+
+No patch edited a test file. All eight failures stopped at the 60-turn cap with every request answered. Rerun once at 120 turns, six of the eight passed: three needed 94 to 130 turns, and two passed in under 20 turns, so a single attempt per task carries real run-to-run spread. Two pollen tasks ran out of their 20 cents at about 115 turns.
+
+The first Claude handoff on those failures spent 37.8 cents against a 24.1 cent allowance, because Claude Code checks its budget after a turn. Claude now goes through the metered relay described above. On the two pollen tasks with a 40 cent cap, one passed on Darkbloom this time, and in the other Claude spent 25.5 cents over 13 requests before the relay refused the next one; the run ended at 28.5 cents in total, under the cap, without passing. Per-run results are in [`results/experiment-4/`](results/experiment-4/).
 
 ## Experiment 3: on fresh code, qwen4 on Darkbloom matched Claude at 2.5% of the cost
 
