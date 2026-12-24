@@ -19,6 +19,7 @@ import os
 import shutil
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -219,7 +220,9 @@ class World(object):
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         self.provider = Provider()
-        sockdir = tempfile.mkdtemp(prefix="bcint")
+        # On Linux the sandbox gives the agent a private /tmp (RULINGS 91), so the fake agent's
+        # control socket lives outside /tmp there, as tests/test_linux_sandbox.py does.
+        sockdir = tempfile.mkdtemp(prefix="bcint", dir="/var/tmp" if sys.platform.startswith("linux") else None)
         self.sockdir = sockdir
         self.control = Control(os.path.join(sockdir, "c.sock"), scripts, [D_KEY, C_KEY])
         shutil.copy(str(FIXTURES / "integration" / "claude"), str(self.bin / "claude"))

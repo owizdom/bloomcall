@@ -150,6 +150,7 @@ def test_no_workspace_tmp_directory_is_on_any_childs_path(env):
             assert entry and not (real(entry) == ws_tmp or real(entry).startswith(ws_tmp + os.sep)), (name, e["PATH"])
 
 
+@pytest.mark.macos_only
 def test_the_git_directory_is_under_home_local_state_and_holds_only_the_developer_git(env):
     for name, e in env.envs().items():
         entries = e["PATH"].split(os.pathsep)
@@ -162,6 +163,7 @@ def test_the_git_directory_is_under_home_local_state_and_holds_only_the_develope
     assert stat.S_IMODE(os.lstat(str(env.bin)).st_mode) & 0o022 == 0
 
 
+@pytest.mark.macos_only
 def test_the_git_directory_is_not_writable_from_inside_the_test_sandbox(env):
     env.runner._base_env(env.ws)
     assert env.bin.is_dir(), "the tool never created $HOME/.local/state/bloomcall/bin"
@@ -211,6 +213,7 @@ def make_victim(tmp_path, name="victim"):
     return victim
 
 
+@pytest.mark.macos_only
 def test_a_symlinked_git_directory_refuses_the_run_and_changes_nothing_outside(env, tmp_path):
     victim = make_victim(tmp_path)
     private_dir(env.home / ".local" / "state")
@@ -222,6 +225,7 @@ def test_a_symlinked_git_directory_refuses_the_run_and_changes_nothing_outside(e
     assert env.bin.is_symlink() and os.readlink(str(env.bin)) == str(victim)
 
 
+@pytest.mark.macos_only
 def test_a_symlinked_state_directory_above_the_git_directory_refuses_the_run(env, tmp_path):
     victim = make_victim(tmp_path)
     (victim / "bin").mkdir()
@@ -235,6 +239,7 @@ def test_a_symlinked_state_directory_above_the_git_directory_refuses_the_run(env
 
 
 @pytest.mark.parametrize("mode", [0o770, 0o777, 0o707, 0o720, 0o702])
+@pytest.mark.macos_only
 def test_a_group_or_world_writable_git_directory_refuses_the_run_and_is_left_alone(env, mode):
     env.prebuild()
     (env.bin / "stray").write_text("stray\n")
@@ -246,6 +251,7 @@ def test_a_group_or_world_writable_git_directory_refuses_the_run_and_is_left_alo
 
 
 @pytest.mark.parametrize("mode", [0o770, 0o777, 0o707])
+@pytest.mark.macos_only
 def test_a_group_or_world_writable_state_directory_refuses_the_run(env, mode):
     env.prebuild()
     os.chmod(str(env.bloomcall), mode)
@@ -254,6 +260,7 @@ def test_a_group_or_world_writable_state_directory_refuses_the_run(env, mode):
     assert snapshot(env.bloomcall) == before
 
 
+@pytest.mark.macos_only
 def test_an_extra_file_in_the_git_directory_is_removed_and_the_directory_rebuilt(env, tmp_path):
     env.prebuild()
     outside = tmp_path / "outside.txt"
@@ -267,6 +274,7 @@ def test_an_extra_file_in_the_git_directory_is_removed_and_the_directory_rebuilt
     assert e["PATH"].split(os.pathsep)[0] == str(env.bin)
 
 
+@pytest.mark.macos_only
 def test_a_git_entry_pointing_elsewhere_is_replaced_and_never_written_through(env, tmp_path):
     env.prebuild()
     other = tmp_path / "other-git"
@@ -280,6 +288,7 @@ def test_a_git_entry_pointing_elsewhere_is_replaced_and_never_written_through(en
     assert sorted(os.listdir(str(env.bin))) == ["git"]
 
 
+@pytest.mark.macos_only
 def test_a_plain_file_named_git_is_replaced_by_the_link(env):
     env.prebuild()
     os.remove(str(env.bin / "git"))
@@ -323,6 +332,7 @@ print(len(calls))
 """
 
 
+@pytest.mark.macos_only
 def test_xcode_select_runs_at_most_once_per_process(tmp_path):
     """Run in a fresh interpreter so no earlier test has warmed a cache."""
     dev = tmp_path / "Developer"
