@@ -39,6 +39,8 @@ The options are `--budget USD` (default 3.00), `--max-turns N` (default 60, up t
 
 The output folder gets one directory per job with its record and patch, a `results.jsonl` line per finished job, and a `report.md` with the totals. If a batch is interrupted, rerunning the same command with the same `--out` picks up where it stopped: finished jobs are not run again, and what they spent still counts against the budget. A job that no longer fits in the budget is skipped, and the batch exits with code 4.
 
+`--jobs N` runs up to N jobs at once and defaults to 1; 4 is a sensible start on a laptop. The budget counts every running job at its full per-job cap, so the total cannot be exceeded even if all of them spend everything.
+
 ### What it refuses to do
 
 - Write to your checkout without `--apply`. Each attempt runs in its own git worktree, under a macOS sandbox that cannot write your checkout, its `.git` or your home directory.
@@ -47,7 +49,7 @@ The output folder gets one directory per job with its record and patch, a `resul
 - Send a request whose worst-case cost does not fit in what is left of `--budget`. For Claude the worst case is the input, counted by Anthropic's free token count and priced at the highest rate the request can incur, plus the longest reply it allows. When that does not fit, the reply limit is lowered, and below 1,024 tokens the request is refused. If a provider ever bills more than its own usage figures said, the run stops and the record shows the real amount.
 - Call a task solved. It says the tests passed, and a green patch can still be wrong, so read it.
 
-Claude's prices are Anthropic's list as of 3 November 2026, in one table in `bloomcall/claude_relay.py`. 1,220 offline tests cover the tool. Use it on code you can afford to have an agent modify.
+Claude's prices are Anthropic's list as of 3 November 2026, in one table in `bloomcall/claude_relay.py`. 1,268 offline tests cover the tool. Use it on code you can afford to have an agent modify.
 
 ## Experiment 4: eight repositories
 

@@ -6,6 +6,7 @@ developer's index, HEAD, refs and object store are never written by inspect, cap
 (apply writes working files only); create and remove touch only this attempt's worktree
 administration entry.
 """
+import hashlib
 import os
 import posixpath
 import shutil
@@ -14,7 +15,8 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
-from .contracts import BloomError, Candidate, Repository, Workspace
+from .contracts import (BloomError, Candidate, Repository, Workspace, ensure_state_root,
+                        exclusive_lock)
 
 GIT_TIMEOUT = 300
 
@@ -179,6 +181,13 @@ def _private_mkdir(path: Path) -> None:
     os.chmod(str(path), 0o700)
 
 
+def _repo_lock(repo: Repository):
+    """Per-repository lock under the state root: serialises worktree add and remove (spec 0013)."""
+    state = ensure_state_root()
+    digest = hashlib.sha256(os.path.realpath(str(repo.root)).encode("utf-8")).hexdigest()
+    return exclusive_lock(state, "locks", digest + ".lock")
+
+
 def create_workspace(repo: Repository, run_dir: Path, arm: str) -> Workspace:
     if arm not in _ARMS:
         raise BloomError("workspace_failed")
@@ -190,7 +199,8 @@ def create_workspace(repo: Repository, run_dir: Path, arm: str) -> Workspace:
         _private_mkdir(base_dir)
         for p in (ws.home, ws.config, ws.tmp):
             _private_mkdir(p)
-        proc = _git(repo.root, ["worktree", "add", "-q", "--detach", str(ws.root), repo.base])
+        with _repo_lock(repo):
+            proc = _git(repo.root, ["worktree", "add", "-q", "--detach", str(ws.root), repo.base])
         if proc.returncode != 0 or not ws.root.is_dir():
             raise BloomError("workspace_failed")
         _record(ws)
@@ -235,21 +245,22 @@ def remove_workspace(repo: Repository, workspace: Workspace) -> None:
     recorded = _RECORDS.get(str(root))
     admin = recorded[1] if recorded else None
     try:
-        if recorded is None:
-            _rmtree(root)
-        elif root.exists() or admin is not None:
-            proc = None
-            if _tree_entry_intact(root, recorded[0]):
-                proc = _git(repo.root, ["worktree", "remove", "--force", str(root)])
-            if proc is None or proc.returncode != 0:
+        with _repo_lock(repo):
+            if recorded is None:
                 _rmtree(root)
-                _drop_admin(repo, admin, root, trusted=True)
-        for p in (workspace.home, workspace.config, workspace.tmp):
-            _rmtree(Path(p))
-        try:
-            os.rmdir(str(root.parent))
-        except OSError:
-            pass
+            elif root.exists() or admin is not None:
+                proc = None
+                if _tree_entry_intact(root, recorded[0]):
+                    proc = _git(repo.root, ["worktree", "remove", "--force", str(root)])
+                if proc is None or proc.returncode != 0:
+                    _rmtree(root)
+                    _drop_admin(repo, admin, root, trusted=True)
+            for p in (workspace.home, workspace.config, workspace.tmp):
+                _rmtree(Path(p))
+            try:
+                os.rmdir(str(root.parent))
+            except OSError:
+                pass
     except BloomError:
         raise BloomError("cleanup_failed") from None
     except OSError:
