@@ -1,0 +1,8 @@
+tasks run: 22 of 40 (positions 1 to 22); cap stops 0; infrastructure exclusions 0
+Claude passed: 22 of 22 (95% interval 85% to 100%)
+Claude mean cost per task: 18.4 cents (95% interval 14.7 to 22.0); median 15.3, range 5.5 to 53.9
+Darkbloom mean cost per solved task: 1.35 cents; all 48 tasks: 107.6 cents
+cost ratio on solved tasks: 13.6x (95% interval 10.9x to 16.3x)
+saving per task over 48: 13.1 cents (95% interval 10.0 to 16.1)
+median time per task, same tasks: Claude 51 s, Darkbloom 119 s
+new Anthropic spend in the main run: $3.78

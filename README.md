@@ -10,12 +10,13 @@ Each experiment answered the question the one before it raised, and the tool gre
 
 | Experiment | Question | Answer |
 |---|---|---|
+| [5](#experiment-5-claude-alone-on-the-same-tasks) | What does starting on Darkbloom save against Claude alone? | 13.6 times cheaper on the tasks Darkbloom solves, 13.1 cents a task saved, no passes lost |
 | [4](#experiment-4-eight-repositories) | Does it hold beyond one repository? | 40 of 48 tasks from eight repositories on Darkbloom alone, $1.08 in total |
 | [3](#experiment-3-code-newer-than-the-models) | On code newer than the models, can Darkbloom do Claude's work? | qwen4 passed 8 of 8 at $0.0041 a task; Claude Opus 5.5 passed 7 of 8 at $0.17 |
 | [2](#experiment-2-darkbloom-first-claude-on-handoff) | Does starting on Darkbloom and handing off to Claude save money? | 54 to 55 of 60 Django bugs fixed at 60 to 65% of Claude's cost |
 | [1](#experiment-1-can-darkblooms-models-drive-an-agent) | Can Darkbloom's models drive an agent at all? | 67 of 71 multi-step tasks solved across six models, for about 7 cents |
 
-As of December 2026 the tool works end to end on macOS and, with bubblewrap, on Linux. It runs single tasks and batches under one budget, and it holds a hard spending cap on both models. Next is running batch jobs side by side, since 48 tasks one after another took over four hours. After that comes running each attempt inside Darkbloom's own sandboxes, so that one job pays Darkbloom for the machine as well as the model.
+As of December 2026 the tool works end to end on macOS and, with bubblewrap, on Linux. It runs single tasks and batches under one budget, runs batch jobs side by side, and holds a hard spending cap on both models. Next is running each attempt inside Darkbloom's own sandboxes, so that one job pays Darkbloom for the machine as well as the model. That step waits on access to Darkbloom's compute.
 
 ## Using it
 
@@ -52,6 +53,29 @@ The output folder gets one directory per job with its record and patch, a `resul
 - Call a task solved. It says the tests passed, and a green patch can still be wrong, so read it.
 
 Claude's prices are Anthropic's list as of 3 November 2026, in one table in `bloomcall/claude_relay.py`. 1,379 offline tests cover the tool. Use it on code you can afford to have an agent modify.
+
+## Experiment 5: Claude alone on the same tasks
+
+Experiment 4 showed what Darkbloom does alone. The question a developer asks is what starting there saves against sending every task to Claude.
+
+For one task, bloomcall pays Darkbloom, and pays Claude too when Darkbloom fails. Claude alone pays Claude every time. On the tasks Darkbloom fails, Claude gets the same task in a fresh worktree either way, so that cost lands on both bills and cancels. The saving is Claude's cost on the 40 tasks Darkbloom solved, minus the $1.08 Darkbloom cost across all 48, and Claude's cost on the 40 was the only number missing.
+
+The plan was written before the run, in [`plan.md`](results/experiment-5/plan.md). It fixed a random order of the 40 tasks, stratified so any prefix holds the repositories in proportion, and Claude Opus 5.5 worked through it alone under the same 60-turn limit, sandbox and tests as the judge. Each task had a 75-cent cap and the run had $4.50, which reached 22 of the 40. Two of the 22 come from the pilot, which the plan allowed because they finished far below its 45-cent cap. No run hit its cap or failed for an infrastructure reason.
+
+| | Result on the 22 |
+|---|---|
+| Claude alone passed | 22 of 22 (95% interval 85% to 100%) |
+| Claude's mean cost per task | 18.4 cents (95% interval 14.7 to 22.0) |
+| Darkbloom's mean cost per solved task | 1.35 cents |
+| Cost ratio on the tasks Darkbloom solves | 13.6 times (95% interval 10.9 to 16.3) |
+| Saving per task across all 48 | 13.1 cents (95% interval 10.0 to 16.1) |
+| Median time per task | Claude 51 s, Darkbloom 119 s |
+
+The intervals use the finite population correction, because 22 of 40 is more than half the population.
+
+Starting on Darkbloom keeps every pass Claude would get, at about a fourteenth of the cost, and takes roughly twice as long per task. On the 8 tasks Darkbloom fails, bloomcall costs 6.7 cents more per task than Claude alone, plus the time of the Darkbloom attempt. Claude failed none of the 22, so on this set bloomcall saves money and gains no passes.
+
+The tasks are all "make these failing tests pass", cut from commits in eight Python repositories, with one run per task on each side. `python3 -I results/experiment-5/analyze.py` recomputes every number above from the run records in [`results/experiment-5/`](results/experiment-5/).
 
 ## Experiment 4: eight repositories
 
@@ -131,7 +155,7 @@ Across 308 tool-using turns, no model called a tool that did not exist or left o
 
 ## Reproduce
 
-Experiments 3 and 4 cut and check their tasks with `evaluation/exp3.py` (`candidates`, `prepare` and `validate`), and Experiment 4 ran them with `bloomcall batch`. Every run record behind the numbers above is in `results/`.
+Experiments 3 and 4 cut and check their tasks with `evaluation/exp3.py` (`candidates`, `prepare` and `validate`), and Experiment 4 ran them with `bloomcall batch`. Experiment 5 ran Claude alone with `evaluation/exp3.py run --arms c`, one task file at a time in the order of `results/experiment-5/claude-order.jsonl`. Every run record behind the numbers above is in `results/`.
 
 Experiment 1 needs Python 3 and a Darkbloom key in a file named by `HEARTH_API_KEY_FILE`:
 
