@@ -1,0 +1,193 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[margin=0.75in,columnsep=0.3in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\renewcommand{\ttdefault}{lmtt}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit}
+\usepackage[hidelinks,pdftitle={Bloomcall: Executable Tests Let Coding Agents Start on Decentralized Inference},pdfauthor={Wisdom Okechukwu}]{hyperref}
+\pdfinfoomitdate=1
+\pdftrailerid{}
+
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\titlespacing*{\section}{0pt}{9pt}{3pt}
+\titlespacing*{\subsection}{0pt}{7pt}{2pt}
+\titleformat{\section}{\large\bfseries}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
+\setlist{nosep,leftmargin=1.3em}
+\setlength{\textfloatsep}{9pt}
+\setlength{\floatsep}{7pt}
+\setlength{\parskip}{2pt}
+\definecolor{dbblue}{HTML}{1F4E79}
+\definecolor{clred}{HTML}{C2502A}
+
+\title{\vspace{-1.6em}\textbf{Bloomcall: Executable Tests Let Coding Agents\\ Start on Decentralized Inference}\vspace{-0.4em}}
+\author{Wisdom Okechukwu}
+\date{\small December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Coding agents send almost every task to a frontier model, although many tasks do not need one. I describe Bloomcall, a tool that gives each task first to an open model served by Darkbloom, a network of idle Macs, and hands it to Claude only when the repository's own tests stay red. Three properties make that first attempt safe to buy from machines the buyer does not control: the tests decide acceptance, every attempt runs in a sandbox, and every request is priced against a hard budget before it is sent. The economics reduce to one condition. Starting cheap pays whenever the cheap attempt costs less than the frontier spend it avoids, which here means Darkbloom needs to solve only one task in eight. On 48 tasks cut from recent commits in eight Python repositories, it solved 40, for \$1.08 in total. On a random 22 of those 40, Claude Opus 5.5 working alone passed all 22 at 18.4 cents a task, against Darkbloom's 1.35. Starting on Darkbloom kept every pass at about a fourteenth of the cost, saving 13.1 cents a task (95\% interval 10.0 to 16.1), and took about twice as long.
+\end{abstract}
+
+\section{Introduction}
+My claim in this report is that for work which comes with an executable acceptance test, the hardest problem with cheap inference goes away. That problem is knowing whether a cheap answer is good enough. Coding is the clearest case, because the repository usually already says what good enough means: the tests pass.
+
+Agents are now most of the demand for tokens: about 80\% of the roughly 39 trillion tokens OpenRouter carries each day come from agents \cite{blockworks}. The usual default for a coding agent is a frontier model on every step. Open models served by networks such as Darkbloom cost far less: in the measurements below, an attempt by qwen4-35b-a3b on Darkbloom cost a median 0.7 cents, and on the 22 tasks run both ways, Claude Opus 5.5 cost between 5 and 97 times as much.
+
+The usual objection is that nobody knows in advance which tasks the cheap model can handle. Routers answer it with a trained guess made before any work is done \cite{routellm}, and cascades with a learned score of the answer \cite{frugalgpt}. For coding, no guess is needed. Run the cheap attempt, run the tests, and escalate only if they fail. A wrong call costs one cheap attempt and nothing more.
+
+An open network adds two problems that a router inside one provider never meets. The agent executes code written by a model running on someone else's machine, and spend is spread over two providers that bill per token after the fact. A cheap tier is only usable if neither problem can hurt the buyer. This report describes a design that handles both, the economics that make it pay, and a measurement of what it saves on real work.
+
+\section{Related work}
+Cascades that try a cheap model first are an established idea. FrugalGPT learns which models to chain and stops when a learned scorer accepts an answer \cite{frugalgpt}. RouteLLM trains a router on preference data to choose between a strong and a weak model before answering \cite{routellm}. For code, Chen et al.\ decide when to escalate from tests the model writes for itself, against a threshold \cite{cascadecode}, and Hudes switches a single local model into reasoning mode when a test run fails \cite{escalate}. Bloomcall differs in where the parts sit. The judge is the repository's own test suite, the tasks are repository-level agent sessions rather than single functions, and the cheap tier is an open network of machines run by other people, which is what makes the sandbox and the metering necessary rather than optional.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/arch.pdf}
+\caption{The tool, in three layers. On the user's machine, each attempt runs a coding-agent harness in a sandbox on a fresh git worktree (1), and the repository's own tests, run offline, decide the result (2). A failure hands the identical task to the frontier model (3, 4). The sandbox's only network port leads to a local bridge or relay, which reserves each request's worst-case cost against one budget ledger before forwarding it to the provider. The relay holds the only API key.}
+\label{fig:arch}
+\end{figure*}
+
+\section{Design}
+Figure~\ref{fig:arch} shows the whole tool. The user gives a task in words and a test command. The agent harness is Claude Code in both attempts. For the first, a local bridge translates its requests into Darkbloom's API, so the same harness drives an open model. If the agent errors, changes no source file or leaves the tests red, Claude Opus 5.5 gets the same task once, in a fresh worktree. The user's checkout is never written unless they ask for the patch to be applied. Three properties carry the design.
+
+\textbf{The tests are the judge.} Acceptance is the exit status of the user's own test command, run in the attempt's worktree. The model's opinion of its work is never consulted, so the network serving the model never needs to be trusted for the result. Darkbloom attests the serving software on each Mac \cite{blockworks}; the tests attest the output.
+
+\textbf{The agent is contained.} Every attempt runs under the operating system's sandbox (sandbox-exec on macOS, bubblewrap on Linux). The agent can read only its own directories, its toolchain and the system, can write only its own worktree and scratch space, holds no API key, and can open exactly one network connection, to the bridge or the relay on the local machine. The test run gets no network at all. A model that produces hostile code can damage only a disposable copy of the repository.
+
+\textbf{The budget is a hard cap.} Spending is reserved before it happens, not counted afterwards. Before each request to Claude, the relay counts the input with Anthropic's free token counter, prices it at the highest rate the request could incur, adds the longest reply it allows, and sends it only if that worst case fits what is left. If it does not fit, the reply limit is lowered, and below 1,024 tokens the request is refused. The real key stays in the relay, outside the sandbox. The bridge does the same for Darkbloom. If a provider ever bills more than its own usage figures said, the run stops.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/results.pdf}
+\caption{(a) Cost of each of the 22 sampled tasks on each model, on a log scale; each line joins one task. (b) Cost per task of each policy as the share of tasks Darkbloom solves varies, with Darkbloom's average attempt at 2.2 cents and Claude's at 18.4. The shaded gap is the saving: 13.1 cents a task at the measured 83\%.}
+\label{fig:results}
+\end{figure*}
+
+\section{Economics}
+For a single task, starting on Darkbloom always pays for its attempt, and pays for Claude only when that attempt fails. Running Claude alone pays for Claude every time. If Darkbloom solves a share $p$ of tasks at an average cost $d$ per attempt, and Claude costs $c$, then starting cheap saves money whenever
+\[ d < p \cdot c, \]
+that is, whenever the cheap attempt costs less than the frontier spend it avoids. In the measurements below, $d$ is 2.2 cents averaged over every task, failures included, and $c$ is 18.4 cents. The break-even share is 12\%, so Darkbloom needs to solve one task in eight. It solved 83\% (Figure~\ref{fig:results}b).
+
+
+
+Three consequences follow. First, the cheap model does not need to be good, only cheap relative to the frontier and right some of the time. The margin here is wide enough that Darkbloom could cost several times more, or solve far fewer tasks, and still pay. Second, the hard tasks cost the same under both policies, because Claude receives the identical task in a fresh worktree either way. The whole saving comes from the tasks the open model solves, and frontier spend concentrates on the tasks that need it. Third, the trade is money for time. On the tasks compared below, a Darkbloom attempt took a median 119 seconds against Claude's 51, and when Darkbloom fails, the user waits for both. That suits continuous integration, batches and overnight queues better than a developer waiting at the keyboard.
+
+The same arithmetic covers the machine the attempt runs on. Darkbloom Compute sells Linux sandboxes at \$0.032 per vCPU-hour plus \$0.008 per GiB-hour, and the provider keeps 90\% \cite{dbdocs}. A 2-vCPU, 4-GiB sandbox for the median attempt of about four minutes costs about 0.6 cents, the same order as that attempt's tokens. A job that runs its attempt on Darkbloom's machines as well as its model would roughly double what each task pays the network, and the added half lands on the product that carries a platform share.
+
+\section{Evidence}
+\subsection{Tasks}
+Tasks were cut from commits made from 1 July 2026 onward in eight of my public Python repositories, using commits that added tests together with the code that makes them pass. The agent receives the code from before the commit plus the new tests, and must make the tests pass without editing them. Of 61 candidates, 48 failed before the commit and passed after it, and those 48 are the set.
+
+\subsection{Darkbloom alone}
+All 48 ran as one batch on qwen4-35b-a3b, one attempt each, with a 60-turn limit and a 20-cent cap. Darkbloom passed 40 (83\%, 95\% interval 70\% to 91\%; Table~\ref{tab:repos}). The batch cost \$1.08; the median task cost 0.7 cents and took about four minutes, and no patch touched a test file. All eight failures were still working when they hit the turn limit. With room for 120 turns, six of the eight passed, two of them in under 20 turns, which shows real run-to-run spread in a single attempt.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Repository & Passed & Darkbloom cost & Median time \\
+\midrule
+glean & 8 of 8 & 1.4\,\textcent{} & 59\,s \\
+yukon-model & 8 of 8 & 13.9\,\textcent{} & 362\,s \\
+culprit & 2 of 2 & 1.0\,\textcent{} & 103\,s \\
+wilt & 1 of 1 & 6.7\,\textcent{} & 530\,s \\
+rung & 5 of 6 & 9.5\,\textcent{} & 96\,s \\
+pester & 3 of 4 & 8.1\,\textcent{} & 71\,s \\
+cowrie & 5 of 7 & 20.1\,\textcent{} & 368\,s \\
+pollen & 8 of 12 & 46.8\,\textcent{} & 600\,s \\
+\midrule
+All & 40 of 48 & 107.6\,\textcent{} & 233\,s \\
+\bottomrule
+\end{tabular}
+\caption{Darkbloom alone (qwen4-35b-a3b), one attempt per task. Cost is the total for the repository's tasks.}
+\label{tab:repos}
+\end{table}
+
+\subsection{What failure costs}
+The open model's cost sits in its failures. A failed attempt keeps working until the turn limit, so it cost a mean 6.7 cents against 1.35 for a solved one, and took a median 478 seconds against 129. The eight failures were 17\% of the tasks and took half of all Darkbloom spend. In the break-even condition, $d$ is therefore mostly the price of failing, and the turn limit is what sets it. Even so, failure is cheap in money, about a third of one Claude attempt. Its real price is time: on those tasks Claude starts about eight minutes later than it would have alone. A signal that stops a stuck attempt early would shorten that wait more than it would cut the bill.
+
+\subsection{Measuring the saving without paying for the tail}
+Comparing two policies usually means running both on every task. Here that would have meant paying Claude for the eight hardest tasks, the most expensive runs in the study, to learn a number that cancels. The economics say what has to be measured: Claude's cost on the eight failed tasks is paid under both policies, so the saving is Claude's cost on the 40 solved tasks minus Darkbloom's \$1.08 on all 48. With a fixed budget, two further choices were made before any money was spent. A random order of the 40 tasks was drawn and recorded before any spend, stratified so that every prefix holds the repositories in proportion; the run could stop wherever the money ran out and still leave a balanced sample that nobody chose. And a run cut off by its cap would have counted at what it spent, which makes the measured saving a lower bound.
+
+\subsection{Claude alone on the same tasks}
+Claude Opus 5.5 worked through that order alone, under the same harness, sandbox, 60-turn limit and tests, with a 75-cent cap per task, until a \$4.50 ceiling stopped it after 22 tasks. No run hit its cap or failed for an infrastructure reason. Intervals use the finite population correction, since 22 of 40 is more than half the population.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Measure, on the 22 sampled tasks & Result \\
+\midrule
+Claude alone passed & 22 of 22 (85--100\%) \\
+Claude's mean cost per task & 18.4\,\textcent{} (14.7--22.0) \\
+Darkbloom's mean cost per solved task & 1.35\,\textcent{} \\
+Cost ratio on tasks Darkbloom solves & 13.6$\times$ (10.9--16.3) \\
+Saving per task across all 48 & 13.1\,\textcent{} (10.0--16.1) \\
+Median time, Claude and Darkbloom & 51\,s and 119\,s \\
+\bottomrule
+\end{tabular}
+\caption{Claude Opus 5.5 working alone on a random 22 of the 40 tasks Darkbloom solved. Ranges are 95\% intervals.}
+\label{tab:exp5}
+\end{table}
+
+Table~\ref{tab:exp5} has the result. Claude passed every sampled task, so starting on Darkbloom lost no passes, and it cost about a fourteenth as much. Task by task the gap is wider than the averages suggest (Figure~\ref{fig:results}a): Claude cost more on all 22, by 5 to 97 times with a median of 35. The ratio of averages is lower because a few tasks were expensive for both, and the ratio of averages is what a buyer actually pays. Claude was also faster on 21 of the 22. Smaller earlier runs pointed the same way: on 60 Django bugs, starting on Darkbloom fixed 54 to 55 at 60 to 65\% of Claude's cost, and on eight tasks written after both models' training cutoffs, Darkbloom passed 8 of 8 against Claude's 7 \cite{bloomcall}.
+
+
+
+\section{A proposed design for Darkbloom}
+This section is theoretical. Nothing in it is built or tested, and it rests only on what Bloomcall does today and on Darkbloom's public documentation. It sketches how the same loop could run inside the network itself, so that a buyer sends one job and Darkbloom does the rest.
+
+Darkbloom already has the two pieces the loop needs. It serves open models, and Darkbloom Compute rents Linux sandboxes on provider Macs, with no inbound ports and outbound traffic only over HTTPS through Darkbloom's gateway \cite{dbdocs}. That network rule is close to Bloomcall's own: the agent can talk to the model and to nothing else.
+
+\textbf{The job.} A buyer submits a snapshot of the repository, the task in words, the test command and a budget in dollars. The budget covers tokens and sandbox minutes together.
+
+\textbf{The attempt.} The coordinator places the job in a sandbox on one provider's Mac. The agent harness runs there on a fresh copy of the repository, and its model calls go to Darkbloom inference through the gateway. When the agent stops, the tests run in the same sandbox with the network closed.
+
+\textbf{The meter.} One ledger reserves each model request at its worst case, as Bloomcall's bridge does, and reserves sandbox time at the hourly rate up to the job's time limit. A job can never spend past its budget, whichever of the two it uses up first.
+
+\textbf{The check.} The buyer should not have to trust one provider's report that the tests passed. A cheap answer is to rerun only the tests, on the returned patch, in a second sandbox on a different provider, which costs seconds of compute and no tokens.
+
+\textbf{The handoff.} If the tests stay red, the job comes back to the buyer with its record and its cost. A frontier model stays on the buyer's side, under the buyer's own key, as it does in Bloomcall today, so Darkbloom never needs to hold a key to another provider.
+
+\textbf{The price.} Each job pays for its tokens and its sandbox time, so the network earns on both.
+
+Some questions are open. The documentation does not say whether a provider can read a sandbox's disk or memory \cite{dbdocs}, which matters for private code. Flaky tests would need a rule, such as passing twice. And the measurements here ran on the buyer's own Mac, so the time and cost of an attempt inside a network sandbox still have to be measured.
+
+\section{What it unlocks}
+\textbf{A unit of work with a price.} A passing test suite is a unit of work that can be bought. A buyer can pay per accepted change and let suppliers compete on cost per pass instead of cost per token. Because acceptance is checked on the buyer's side, a wrong answer from any machine costs only its attempt.
+
+\textbf{Agent demand for open compute.} Decentralized inference grows with the work buyers hand it. For any task with an executable check (tests, a type checker, a build), the check carries the trust, so an open network can take the first attempt at a large share of agent traffic and the frontier model sees what is left.
+
+\textbf{One job, both products.} With the design above, a single coding job would buy the network's tokens and its compute together. Bloomcall already runs under bubblewrap on Linux, the system those sandboxes run.
+
+\textbf{Continuous integration.} A failing CI run already supplies the two inputs the tool needs, a repository and a test command. On a Linux runner, it can propose a fix at Darkbloom prices before anyone is paged.
+
+\section{Limits}
+The evidence is 48 tasks from eight Python repositories, all of one kind: make failing tests pass. Each task ran once per model, and Claude ran on 22 of the 40. The tests are the only judge, so weak tests accept wrong patches, and nothing here stops a model from writing code that passes the tests and does something else as well; a person still reads the patch. Claude's cost on tasks Darkbloom fails was not measured, since it cancels, but on those tasks the cascade adds Darkbloom's attempt (6.7 cents each here) and its time. Claude's prices are Anthropic's list as of 3 November 2026, and Darkbloom's prices move. The handoff starts Claude from scratch; letting it build on the failed attempt might cut its cost further, and is untested.
+
+\section{Conclusion}
+Cheap inference has mostly been sold as cheap tokens. For coding agents, the useful framing is cheap attempts with an exact check. Once the tests decide, the sandbox contains the damage and the budget is enforced before spending, an open network of idle Macs can do most of the work at a small fraction of the frontier price, and the frontier model stays in reserve for the tasks that need it. More generally, I expect the availability of a verifier, more than the quality gap between models, to decide how much agent work moves to open compute. The code, the run records and a script that recomputes every number here are public \cite{bloomcall}.
+
+\begin{thebibliography}{9}\footnotesize\raggedright
+\setlength{\itemsep}{0pt}
+\bibitem{frugalgpt} L.~Chen, M.~Zaharia, J.~Zou. FrugalGPT: How to use large language models while reducing cost and improving performance. arXiv:2305.05176, 2023.
+\bibitem{routellm} I.~Ong, A.~Almahairi, et al. RouteLLM: Learning to route LLMs with preference data. ICLR 2025; arXiv:2406.18665.
+\bibitem{cascadecode} B.~Chen, M.~Zhu, B.~Dolan-Gavitt, et al. Model cascading for code: A cascaded black-box multi-model framework for cost-efficient code completion with self-testing. arXiv:2405.15842, 2024.
+\bibitem{escalate} B.~K.~Hudes. Escalate on failure: A single-model mode-switching cascade for local code generation. arXiv:2611.38055, 2026.
+\bibitem{blockworks} Blockworks Research. Eigen: Organizing the world's idle compute. 17 December 2026.
+\bibitem{dbdocs} Darkbloom documentation, agent sandboxes. docs.darkbloom.dev/sandboxes/overview, read 20 December 2026.
+\bibitem{bloomcall} W.~Okechukwu. Bloomcall. github.com/owizdom/bloomcall, December 2026.
+\end{thebibliography}
+
+\end{document}

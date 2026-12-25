@@ -4,6 +4,8 @@ bloomcall runs a coding agent on Darkbloom, the network of idle Macs that serves
 
 On 48 recent tasks from eight of my repositories, Darkbloom alone got the tests passing on 40, for $1.08 in total.
 
+The design, the economics and the measurements are written up in a four-page report, [Bloomcall: Executable Tests Let Coding Agents Start on Decentralized Inference](paper/main.pdf).
+
 ## Where it stands
 
 Each experiment answered the question the one before it raised, and the tool grew out of the answers.
@@ -173,6 +175,7 @@ The tool's own tests run with `uv run --no-project --with pytest pytest -q`.
 
 ## Links
 
+- The report: [paper/main.pdf](paper/main.pdf), built from `paper/main.tex`; `paper/figures.py` draws the charts from `results/`
 - Darkbloom: https://darkbloom.dev
 - Darkbloom on GitHub: https://github.com/Layr-Labs/d-inference
 - SWE-bench Verified: https://www.swebench.com
