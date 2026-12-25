@@ -280,3 +280,29 @@ def error_line(code):
         if c == code:
             return "bloomcall: " + text + "\n"
     raise KeyError(code)
+
+
+# ----------------------------------------------------------------------------- platforms
+# Spec 0014 section 5: tests that execute sandbox-exec run only on macOS, tests that execute
+# bwrap only on Linux. The other platform DESELECTS them (they are counted as deselected in the
+# summary line); nothing is ever skipped or xfailed.
+
+_PLATFORM_MARKERS = {"darwin": "macos_only", "linux": "linux_only"}
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "macos_only: executes sandbox-exec or needs macOS; deselected elsewhere")
+    config.addinivalue_line("markers", "linux_only: executes bwrap or needs Linux; deselected elsewhere")
+
+
+def pytest_collection_modifyitems(config, items):
+    import sys
+
+    mine = _PLATFORM_MARKERS.get("linux" if sys.platform.startswith("linux") else sys.platform)
+    foreign = set(_PLATFORM_MARKERS.values()) - {mine}
+    keep, drop = [], []
+    for item in items:
+        (drop if any(item.get_closest_marker(name) for name in foreign) else keep).append(item)
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = keep

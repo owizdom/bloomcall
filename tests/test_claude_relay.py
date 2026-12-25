@@ -969,6 +969,7 @@ def test_R8_the_launched_claude_gets_the_relay_url_and_client_key_and_no_real_ke
     assert "--max-budget-usd" in argv  # still passed as a second line of defence
 
 
+@pytest.mark.macos_only  # reads the sandbox-exec profile text; Linux has L5
 def test_R8_claude_sandbox_reaches_only_the_relays_loopback_port(tmp_path, monkeypatch, private_home):
     handle = relay_stub(port=45873)
     argv, _env = captured_launch(monkeypatch, tmp_path, "c", handle)

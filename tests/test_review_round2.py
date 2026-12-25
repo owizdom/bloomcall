@@ -331,6 +331,7 @@ def _admin_of(ws):
     return Path(text.split(":", 1)[1].strip())
 
 
+@pytest.mark.macos_only
 def test_remove_workspace_raises_when_the_recorded_admin_directory_cannot_be_removed(
         repo_path, run_dir, frozen_admin):
     """Ruling 47, last sentence: if it cannot guarantee the unregistration, it raises."""
@@ -343,6 +344,7 @@ def test_remove_workspace_raises_when_the_recorded_admin_directory_cannot_be_rem
     assert admin.is_dir(), "the admin directory was supposed to be undeletable"
 
 
+@pytest.mark.macos_only
 def test_the_cascade_reports_cleanup_failed_when_the_admin_directory_cannot_be_removed(
         tmp_path, frozen_admin, sentinels):
     """Ruling 47 with ruling 31: the real remove_workspace on a real worktree, driven by the

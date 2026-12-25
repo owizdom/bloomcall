@@ -19,6 +19,7 @@ import os
 import shutil
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -219,13 +220,19 @@ class World(object):
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         self.provider = Provider()
-        sockdir = tempfile.mkdtemp(prefix="bcint")
+        # On Linux the sandbox gives the agent a private /tmp (RULINGS 91), so the fake agent's
+        # control socket lives outside /tmp there, as tests/test_linux_sandbox.py does.
+        sockdir = tempfile.mkdtemp(prefix="bcint", dir="/var/tmp" if sys.platform.startswith("linux") else None)
         self.sockdir = sockdir
         self.control = Control(os.path.join(sockdir, "c.sock"), scripts, [D_KEY, C_KEY])
         shutil.copy(str(FIXTURES / "integration" / "claude"), str(self.bin / "claude"))
         shutil.copy(str(FIXTURES / "agent" / "claude"), str(self.bin / "fake_agent.py"))
         (self.bin / "config.json").write_text(json.dumps({"socket": os.path.join(sockdir, "c.sock")}))
         self.path = str(self.bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
+        if sys.platform.startswith("linux"):
+            # RULINGS 98 hides /var/tmp, so the control socket's directory goes on PATH: tool
+            # directories are the one thing the Linux sandbox binds back read-only.
+            self.path = sockdir + os.pathsep + self.path
         # The runner and the sandbox read the process environment, not the env handed to main.
         monkeypatch.setenv("PATH", self.path)
         for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "DARKBLOOM_API_KEY", "HEARTH_API_KEY_FILE"):

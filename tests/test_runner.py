@@ -648,6 +648,7 @@ def test_sandbox_denies_writes_through_a_symlink_that_leaves_the_workspace(repo,
     assert control.returncode == 0  # the unsandboxed control writes there, so the denial above is real
 
 
+@pytest.mark.macos_only
 def test_sandboxed_tests_cannot_reach_loopback_services(repo, run_dir):
     _r, ws = new_ws(repo, run_dir, "d")
     srv = socket.socket()

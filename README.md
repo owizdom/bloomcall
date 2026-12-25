@@ -15,11 +15,13 @@ Each experiment answered the question the one before it raised, and the tool gre
 | [2](#experiment-2-darkbloom-first-claude-on-handoff) | Does starting on Darkbloom and handing off to Claude save money? | 54 to 55 of 60 Django bugs fixed at 60 to 65% of Claude's cost |
 | [1](#experiment-1-can-darkblooms-models-drive-an-agent) | Can Darkbloom's models drive an agent at all? | 67 of 71 multi-step tasks solved across six models, for about 7 cents |
 
-As of December 2026 the tool works end to end on macOS. It runs single tasks and batches under one budget, and it holds a hard spending cap on both models. Next is running batch jobs side by side, since 48 tasks one after another took over four hours. After that comes a Linux sandbox so it can run in CI, and then running each attempt inside Darkbloom's own sandboxes, so that one job pays Darkbloom for the machine as well as the model.
+As of December 2026 the tool works end to end on macOS and, with bubblewrap, on Linux. It runs single tasks and batches under one budget, and it holds a hard spending cap on both models. Next is running batch jobs side by side, since 48 tasks one after another took over four hours. After that comes running each attempt inside Darkbloom's own sandboxes, so that one job pays Darkbloom for the machine as well as the model.
 
 ## Using it
 
-You need macOS, Python 3.9 or later, Claude Code on your PATH and a Darkbloom API key. An Anthropic key is optional.
+You need macOS or Linux, Python 3.9 or later, Claude Code on your PATH and a Darkbloom API key. An Anthropic key is optional.
+
+On Linux the sandbox is bubblewrap, version 0.4 or later, found on your PATH. If it is missing, or the kernel will not let it create namespaces, the run stops before anything is spent. Inside Docker, bubblewrap needs the container to allow user namespaces: start it with `--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`. That combination was checked on Docker 29.4.1 with bubblewrap 0.9.0.
 
 ```
 pipx install git+https://github.com/owizdom/bloomcall
@@ -43,13 +45,13 @@ The output folder gets one directory per job with its record and patch, a `resul
 
 ### What it refuses to do
 
-- Write to your checkout without `--apply`. Each attempt runs in its own git worktree, under a macOS sandbox that cannot write your checkout, its `.git` or your home directory.
+- Write to your checkout without `--apply`. Each attempt runs in its own git worktree, under a sandbox (sandbox-exec on macOS, bubblewrap on Linux) that cannot write your checkout, its `.git` or your home directory.
 - Start on a dirty repository or an unusual git setup. It checks before spending anything.
 - Show an API key to the agent, your test command, its records or its output. Claude talks to a local relay that holds the real key, and the agent's sandbox can reach only that relay or the Darkbloom bridge, never the internet.
 - Send a request whose worst-case cost does not fit in what is left of `--budget`. For Claude the worst case is the input, counted by Anthropic's free token count and priced at the highest rate the request can incur, plus the longest reply it allows. When that does not fit, the reply limit is lowered, and below 1,024 tokens the request is refused. If a provider ever bills more than its own usage figures said, the run stops and the record shows the real amount.
 - Call a task solved. It says the tests passed, and a green patch can still be wrong, so read it.
 
-Claude's prices are Anthropic's list as of 3 November 2026, in one table in `bloomcall/claude_relay.py`. 1,268 offline tests cover the tool. Use it on code you can afford to have an agent modify.
+Claude's prices are Anthropic's list as of 3 November 2026, in one table in `bloomcall/claude_relay.py`. 1,379 offline tests cover the tool. Use it on code you can afford to have an agent modify.
 
 ## Experiment 4: eight repositories
 

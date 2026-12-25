@@ -710,6 +710,7 @@ def seed_messy_bin(home):
 
 
 @pytest.mark.parametrize("trial", [1, 2, 3])
+@pytest.mark.macos_only
 def test_p8_concurrent_rebuilds_end_with_exactly_one_git_entry_and_no_failures(tmp_path, trial):
     from bloomcall.sandbox import developer_bin
     devbin = developer_bin()
@@ -729,6 +730,7 @@ def test_p8_concurrent_rebuilds_end_with_exactly_one_git_entry_and_no_failures(t
     assert not (target / "bin.lock").exists()
 
 
+@pytest.mark.macos_only
 def test_p8_a_run_waits_while_another_process_holds_bin_lock(tmp_path):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
